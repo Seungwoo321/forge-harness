@@ -21,6 +21,10 @@ A trusted migration adapter holds independently quiesced or immutable legacy inp
 
 Publish one private file atomically in a managed retention directory outside the source and scratch. Verify against its pinned archive digest and each entry digest. A byte-identical retry can reuse an existing verified artifact; a conflict is never overwritten. The core archive is not a complete cutover backup: referenced recovery artifacts and other authoritative input locations must still be preserved and restored under the real writer fence before switching authority. No public command can create that fence or migrate live state on the strength of a backup receipt.
 
+### Shadow import
+
+Before cutover, reconstruct the verified core archive in owned temporary storage and validate the reconstructed source seal and reference graph with the legacy reader. An offline shadow projection preserves observed goal and unit IDs and revisions, required closed dependencies, and pending receipt references without copying opaque history. Publish it as one private `legacy-shadow.sqlite` file after an atomic SQLite transaction and complete row readback; a conflicting destination is not replaced. Use a distinct database identity that the live work-state reader rejects. The shadow is evidence of core projection parity, not a native custody or authority-transition receipt. Full migration still requires independently fencing and retiring old writers, preserving referenced recovery artifacts, and proving behavior parity before activation.
+
 ## Session lifecycle and enforcement
 
 After verified close has recorded the completed unit and its proof, compare observable product behavior at the latest authoritative base with the current To-Be snapshot. Select the next unfinished, actionable gap; do not hand off the completed task itself. If no actionable gap remains or the remaining work is genuinely blocked, park or finish the goal with its reason and do not launch an empty session. Recovery of an interrupted, unfinished unit is separate and reconstructs that unit’s current state without reopening completed work.

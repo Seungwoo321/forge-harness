@@ -17,14 +17,14 @@ function canonicalEntries(entries) {
  return entries.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
 }
 
-function check(bytes,expectedDigest) {
+function check(bytes,expectedDigest,includeFiles=false) {
  if(digest(bytes)!==expectedDigest)fail('backup bytes do not match the pinned digest');
  let parsed;
  try{parsed=JSON.parse(bytes);}catch{fail('invalid backup JSON');}
  if(parsed?.schema!==schema || !sha.test(parsed.sourceSeal) || !Array.isArray(parsed.files) || parsed.files.length>fileLimit)fail('invalid backup manifest');
  let last='',total=0;
  for(const entry of parsed.files){
-  if(!allowed.test(entry?.path) || entry.path<=last || typeof entry.content!=='string' || !sha.test(entry.digest))
+  if(typeof entry?.path!=='string' || !allowed.test(entry.path) || entry.path<=last || typeof entry.content!=='string' || !sha.test(entry.digest))
    fail('invalid or duplicate backup entry');
   const bytes=Buffer.from(entry.content,'base64');
   if(bytes.toString('base64')!==entry.content || digest(bytes)!==entry.digest || entry.size!==bytes.length)
@@ -33,10 +33,11 @@ function check(bytes,expectedDigest) {
   if(total>dataLimit)fail('backup data exceeds the supported bound');
   last=entry.path;
  }
- return {schema,sourceSeal:parsed.sourceSeal,digest:expectedDigest,fileCount:parsed.files.length,bytes:total};
+ return {schema,sourceSeal:parsed.sourceSeal,digest:expectedDigest,fileCount:parsed.files.length,bytes:total,
+  ...(includeFiles ? {files:parsed.files.map(row=>({path:row.path,content:Buffer.from(row.content,'base64')}))} : {})};
 }
 
-export async function verifyLegacyCoreBackup(filename,expectedDigest) {
+async function readBackup(filename,expectedDigest,includeFiles) {
  if(!path.isAbsolute(filename??'') || !sha.test(expectedDigest??''))fail('an absolute backup path and pinned digest are required');
  if(await realpath(filename)!==filename)fail('backup path must be canonical and not a symbolic link');
  const version=stat=>[stat.dev,stat.ino,stat.size,stat.mtimeNs].join(':');
@@ -55,9 +56,14 @@ export async function verifyLegacyCoreBackup(filename,expectedDigest) {
   }
   if(read!==Number(stat.size) || version(await handle.stat({bigint:true}))!==version(stat)
      || version(await lstat(filename,{bigint:true}))!==version(stat))fail('backup changed during verification');
-  return check(bytes.subarray(0,read),expectedDigest);
+  return check(bytes.subarray(0,read),expectedDigest,includeFiles);
  }finally{await handle.close();}
 }
+
+export const verifyLegacyCoreBackup = (filename,expectedDigest) => readBackup(filename,expectedDigest,false);
+
+// Return captured, already verified core bytes for private migration reconstruction only.
+export const readVerifiedLegacyCoreBackup = (filename,expectedDigest) => readBackup(filename,expectedDigest,true);
 
 // An adapter must actually hold an independently established immutable/quiesced source
 // throughout this call. No CLI or production adapter can grant that authority yet.

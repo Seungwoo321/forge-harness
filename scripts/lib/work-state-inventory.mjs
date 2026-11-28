@@ -3,6 +3,8 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { selectExecutionPolicy, validateGoal } from './continuity-decision.mjs';
+import { effectArgsDigest } from './approvals.mjs';
+import { goalOwner } from './continuity-custody.mjs';
 import { sessionEffectRetired } from './ledger.mjs';
 import { prepareEffect } from './policy.mjs';
 import { validateTaskReceipt } from './session-task.mjs';
@@ -12,6 +14,12 @@ const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const effectKey = /^sha256:[a-f0-9]{64}$/;
 const unitStates = new Set(['Scoped','Implementing','SelfGated','InReview','Accepted','Delivering','Delivered','Blocked','Stopped','Closed']);
 const unresolvedStatuses = new Set(['unknown','uncertain','pending','running']);
+const liveWatchStatuses = new Set(['active','paused','HOLD']);
+const terminalWatchStatuses = new Set(['removed','retired','expired','exhausted']);
+const reconciliationDomains = Object.freeze({
+ goals:['adoptions','bootstraps','handovers','rebindings','reviews','stoppedOwnerRecoveries','transfers'],
+ units:['failures','retryContinuations','retryResumptions','sessionFinalizationHistory','gateRecoveryHistory'],
+});
 const effectEvents = new Set(['intent','submission','result']);
 const recheckStatuses = new Set(['not-applied','remote-ahead','conflict']);
 const knownStatuses = new Set([...unresolvedStatuses,...recheckStatuses,'completed','open','closed','merged']);
@@ -131,20 +139,34 @@ function currentReceipt(value,known,name,allowedEffects) {
  return {seq:value.seq,key:value.key};
 }
 
-async function inspectWatches(root,units,goals,knownEffects,observed,locks) {
+async function inspectWatches(root,units,goals,goalRecords,knownEffects,observed,locks) {
  const dir=path.join(root,'watches');
  const entries=await directoryEntries(dir);
- const lock=entries.find(item=>item.name==='.store.lock');
- if(lock){if(!lock.isFile())throw invalid('invalid watch lock marker');locks.push({record:'watches',lock:lock.name});}
+ for(const lock of entries.filter(item=>['.store.lock','.runner.lock'].includes(item.name))){
+  if(!lock.isFile())throw invalid('invalid watch lock marker');
+  locks.push({record:'watches',lock:lock.name});
+ }
  const bytes=await directFile(path.join(dir,'store.json'),8*1024*1024);
- if(!bytes)return [];
+ if(!bytes)return {pending:[],live:[],runnerPresent:false};
  observed.push(['watches',digest(bytes)]);
  const store=parseRecord(bytes,'watch store');
  if(store.schema!=='harness.watches/1' || !Array.isArray(store.watches))throw invalid('invalid watch store schema');
- const seen=new Set(),pending=[];
+ const seen=new Set(),pending=[],live=[];
  for(const watch of store.watches) {
-  if(!object(watch) || !id(watch.id) || seen.has(watch.id) || typeof watch.status!=='string')throw invalid('invalid watch identity or status');
+  if(!object(watch) || !id(watch.id) || seen.has(watch.id) || (!liveWatchStatuses.has(watch.status) && !terminalWatchStatuses.has(watch.status)))throw invalid('invalid watch identity or status');
   seen.add(watch.id);
+  if(liveWatchStatuses.has(watch.status)){
+   const unit=units.get(watch.unit), goal=goals.get(watch.goalId);
+   if(!id(watch.unit) || !id(watch.goalId) || !key(watch.custodyDigest) || !path.isAbsolute(watch.stateRoot??''))
+    throw invalid('live watch lacks a valid custody reference');
+   let binding='unverified';
+   if(unit?.goalId===watch.goalId && goal?.remaining[0]===watch.unit && ['active','blocked'].includes(goal.status)
+      && !['Closed','Stopped'].includes(unit.status)){
+    const owner=goalOwner(goalRecords.get(watch.goalId),watch.unit);
+    if(owner && effectArgsDigest(owner)===watch.custodyDigest)binding='custody-digest-matched';
+   }
+   live.push({watch:watch.id,unit:watch.unit,goalId:watch.goalId,status:watch.status,binding});
+  }
   if(watch.pending===undefined || watch.pending===null)continue;
   if(!key(watch.pending) || !id(watch.unit) || !id(watch.goalId)
      || !units.has(watch.unit) || !goals.has(watch.goalId)
@@ -164,19 +186,25 @@ async function inspectWatches(root,units,goals,knownEffects,observed,locks) {
   pending.push({watch:watch.id,unit:watch.unit,goalId:watch.goalId,seq:attempt.seq,key:attempt.key,
    phase:found?'observed-intent':'reserved-before-intent'});
  }
- return pending.sort((a,b)=>a.watch<b.watch?-1:a.watch>b.watch?1:0);
+ const byWatch=(a,b)=>a.watch<b.watch?-1:a.watch>b.watch?1:0;
+ return {pending:pending.sort(byWatch),live:live.sort(byWatch),runnerPresent:store.runner!=null};
 }
 
 async function scan(root) {
- const units=new Map(),goals=new Map(),knownEffects=new Map(),pendingEffects=[],pendingFinalizations=[],locks=[],observed=[];
+ const units=new Map(),goals=new Map(),goalRecords=new Map(),knownEffects=new Map(),pendingEffects=[],pendingFinalizations=[],locks=[],observed=[],priorReceiptDomains=[];
  let closedGoals=0,terminalEffects=0;
+ const causeLock=await optionalStat(path.join(root,'causes.json.lock'));
+ if(causeLock){if(!causeLock.isFile())throw invalid('invalid cause registry lock marker');locks.push({record:'causes.json',lock:'causes.json.lock'});}
+ const causes=await directFile(path.join(root,'causes.json'),8*1024*1024);
+ if(causes){parseRecord(causes,'cause registry');observed.push(['causes.json',digest(causes)]);}
  for(const type of ['goals','units']){
   const dir=path.join(root,type), children=await directoryEntries(dir);
   for(const item of children){
    if(!id(item.name) || !item.isDirectory())throw invalid('invalid '+type+' namespace entry');
    const rel=type+'/'+item.name,entryRoot=path.join(root,rel);
    const entries=await directoryEntries(entryRoot);
-   for(const lock of entries.filter(x=>x.name==='.lock' || type==='units' && x.name==='.ledger.lock')){
+   for(const lock of entries.filter(x=>['.lock','.lock.guard'].includes(x.name) || type==='units' &&
+    ['.ledger.lock','.ledger.lock.guard','.goal-acceptance.lock','.legacy-fence.lease'].includes(x.name))){
     if(!lock.isFile())throw invalid('invalid lock marker');
     locks.push({record:rel,lock:lock.name});
    }
@@ -189,9 +217,16 @@ async function scan(root) {
     continue;
    }
    const record=parseRecord(data,type==='goals'?'goal record':'unit record');
+   for(const field of reconciliationDomains[type]){
+    const entries=record[field];
+    if(entries==null)continue;
+    if(!Array.isArray(entries) || !entries.every(object))throw invalid('invalid legacy reconciliation domain: '+field);
+    if(entries.length)priorReceiptDomains.push({record:rel,domain:field,count:entries.length});
+   }
    if(type==='goals'){
     if(record.schema!=='harness.goal/1' || record.goal?.id!==item.name || !revision(record.revision))throw invalid('invalid goal record identity or revision');
     try{validateGoal(record.goal);selectExecutionPolicy(record.policy,'implementation');}catch{throw invalid('invalid goal state or execution policy');}
+    goalRecords.set(item.name,record);
     goals.set(item.name,{id:item.name,revision:record.revision,status:record.goal.status,remaining:record.goal.remaining});
     if(record.goal.status==='complete')closedGoals++;
     continue;
@@ -221,20 +256,22 @@ async function scan(root) {
   if(!unit){planned.push({goal:goal.id,unit:name});continue;}
   if(unit.goalId!==null && unit.goalId!==goal.id)throw invalid('goal remaining unit is bound to a different goal');
  }
- const pendingWatches=await inspectWatches(root,units,goals,knownEffects,observed,locks);
+ const {pending:pendingWatches,live:liveWatches,runnerPresent:watchRunnerPresent}=await inspectWatches(root,units,goals,goalRecords,knownEffects,observed,locks);
  const pendingUnits=new Set([...pendingEffects,...pendingWatches].map(row=>row.unit));
  const currentUnits=[...units.values()].filter(row=>row.status!=='Closed' || pendingUnits.has(row.id));
- const validated=new Set();
+ const validated=new Set(),dependencies=new Map();
  for(const unit of currentUnits){
   if(unit.goalId!==null && !goals.has(unit.goalId))throw invalid('unit references a missing goal');
   const chain=new Set([unit.id]);
   for(let target=unit.targetUnit;target!==null && !validated.has(target);target=units.get(target).targetUnit){
    if(chain.has(target) || !units.has(target))throw invalid('unit references a missing or circular review target');
    chain.add(target);
+   if(units.get(target).status==='Closed')dependencies.set(target,units.get(target));
   }
   for(const checked of chain)validated.add(checked);
  }
- return {sourceSeal:digest(JSON.stringify({observed,locks})),currentUnits,
+ return {sourceSeal:digest(JSON.stringify({observed,locks})),currentUnits,priorReceiptDomains,
+  liveWatches,watchRunnerPresent,closedDependencies:[...dependencies.values()],causeRegistryPresent:causes!=null,
   currentGoals:[...goals.values()].filter(row=>row.status!=='complete'),planned,pendingEffects,pendingFinalizations,pendingWatches,locks,
   omitted:{closedUnits:units.size-currentUnits.length,completedGoals:closedGoals,terminalEffects}};
 }

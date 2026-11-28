@@ -141,3 +141,110 @@ sqliteTest('a path disappearing after stat is not recreated by the native opener
   }
   assert.equal(existsSync(filename), false);
 });
+
+const transfer={operation:'transfer-alpha',changes:[
+  {kind:'unit',key:'alpha',expectedRevision:1,value:{owner:'incoming'}},
+  {kind:'effect',key:'delivery',expectedRevision:0,value:{state:'reconciled'}},
+  {kind:'receipt',key:'transfer',expectedRevision:0,value:{owner:'incoming',verified:true}},
+]};
+
+sqliteTest('a custody batch couples records and immutable retry evidence without exposing an old owner', async t=>{
+  const filename=fixture(t);
+  const store=await openSqliteWorkState(filename,{initialize:true});
+  const observer=await openSqliteWorkState(filename);
+  try{
+    store.commit(input);
+    const expected={operation:transfer.operation,revisions:transfer.changes.map(({kind,key,expectedRevision})=>({kind,key,revision:expectedRevision+1}))};
+    assert.deepEqual(store.commitBatch(transfer),{...expected,replayed:false});
+    for(const {kind,key,expectedRevision,value} of transfer.changes)
+      assert.deepEqual(observer.read(kind,key),{revision:expectedRevision+1,value});
+    assert.deepEqual(observer.commitBatch(transfer),{...expected,replayed:true});
+    assert.throws(()=>observer.commit({...input,operation:transfer.operation}),{code:'SQLITE_STATE_OPERATION_CONFLICT'});
+    assert.throws(()=>observer.commitBatch({...transfer,changes:[...transfer.changes].reverse()}),{code:'SQLITE_STATE_OPERATION_CONFLICT'});
+    assert.throws(()=>observer.commitBatch({...transfer,operation:input.operation}),{code:'SQLITE_STATE_OPERATION_CONFLICT'});
+  } finally{observer.close();store.close();}
+  const reopened=await openSqliteWorkState(filename);
+  try{assert.equal(reopened.commitBatch(transfer).replayed,true);}
+  finally{reopened.close();}
+});
+
+sqliteTest('a stale member or failed late receipt never leaves other custody revisions or events',async t=>{
+  const filename=fixture(t);
+  const store=await openSqliteWorkState(filename,{initialize:true});
+  const other=await openSqliteWorkState(filename);
+  const probe=new DatabaseSync(filename);
+  try{
+    other.commit(input);
+    const stale={...transfer,changes:transfer.changes.map((change,index)=>index===2?{...change,expectedRevision:1}:change)};
+    assert.throws(()=>store.commitBatch(stale),{code:'SQLITE_STATE_STALE'});
+    probe.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON work_event WHEN NEW.kind='receipt' BEGIN SELECT raise(ABORT, 'failed late receipt'); END");
+    assert.throws(()=>store.commitBatch(transfer),/failed late receipt/);
+    assert.deepEqual(other.read('unit','alpha'),{revision:1,value:input.value});
+    assert.equal(other.read('effect','delivery'),null);
+    assert.equal(other.read('receipt','transfer'),null);
+    assert.equal(probe.prepare('SELECT count(*) AS n FROM work_event').get().n,1);
+    probe.exec('DROP TRIGGER fail_receipt');
+    assert.equal(store.commitBatch(transfer).replayed,false);
+    assert.equal(probe.prepare('SELECT count(*) AS n FROM work_event').get().n,4);
+    probe.prepare('DELETE FROM work_event WHERE kind=?').run('receipt');
+    assert.throws(()=>other.commitBatch(transfer),{code:'SQLITE_STATE_INVALID'});
+    probe.prepare('DELETE FROM work_event WHERE operation=?').run(transfer.operation);
+    assert.throws(()=>other.commitBatch(transfer),{code:'SQLITE_STATE_INVALID'});
+  }finally{probe.close();other.close();store.close();}
+});
+
+sqliteTest('invalid batch shapes do not write and read-only SQLite offers no batch capabilities',async t=>{
+  const filename=fixture(t);
+  const store=await openSqliteWorkState(filename,{initialize:true});
+  const readOnly=await openSqliteWorkState(filename,{readOnly:true});
+  try{
+    for(const changes of [[],[input],[input,input],Array(65).fill(input),Array(2)]){
+      assert.throws(()=>store.commitBatch({operation:'batch-validation',changes}),{code:'SQLITE_STATE_INVALID'});
+    }
+    assert.equal(readOnly.commitBatch,undefined);
+    assert.equal(readOnly.read('unit','alpha'),null);
+  } finally{readOnly.close();store.close();}
+});
+
+
+sqliteTest('an adjacent writer cannot partially admit an atomic batch',async t=>{
+  const filename=fixture(t);
+  const store=await openSqliteWorkState(filename,{initialize:true,busyMs:0});
+  const writer=new DatabaseSync(filename);
+  try{
+    store.commit(input);
+    writer.exec('BEGIN IMMEDIATE');
+    assert.throws(()=>store.commitBatch(transfer),/locked/);
+    writer.exec('ROLLBACK');
+    assert.deepEqual(store.read('unit','alpha'),{revision:1,value:input.value});
+    assert.equal(store.read('receipt','transfer'),null);
+    assert.equal(store.commitBatch(transfer).replayed,false);
+  }finally{writer.close();store.close();}
+});
+
+
+sqliteTest('orphan and surplus companions cannot be hidden by a smaller disjoint plan or single write',async t=>{
+  const filename=fixture(t);
+  const store=await openSqliteWorkState(filename,{initialize:true});
+  const probe=new DatabaseSync(filename);
+  try {
+    store.commit(input);
+    store.commitBatch(transfer);
+    const receipts=probe.prepare("SELECT operation,kind,key,revision,input_digest FROM work_event WHERE operation LIKE '@batch:%' ORDER BY operation").all();
+    assert.equal(receipts.length,2);
+    const prefix=receipts[1].operation.slice(0,-1);
+    const { input_digest }=receipts[1];
+    probe.prepare('INSERT INTO work_event VALUES(?,?,?,?,?)').run(prefix+'63','unit','extra',1,input_digest);
+    assert.throws(()=>store.commitBatch(transfer),{code:'SQLITE_STATE_INVALID'});
+    probe.prepare('DELETE FROM work_event WHERE operation IN (?,?,?)').run(prefix+'63',receipts[0].operation,transfer.operation);
+    const disjoint={operation:transfer.operation,changes:[
+      {kind:'unit',key:'new',expectedRevision:0,value:{}},
+      {kind:'receipt',key:'new',expectedRevision:0,value:{}},
+    ]};
+    assert.throws(()=>store.commitBatch(disjoint),{code:'SQLITE_STATE_INVALID'});
+    assert.throws(()=>store.commit({...disjoint.changes[0],operation:transfer.operation}),{code:'SQLITE_STATE_INVALID'});
+    assert.equal(store.read('unit','new'),null);
+    assert.equal(store.read('receipt','new'),null);
+    assert.equal(store.commitBatch({...disjoint,operation:transfer.operation+':derived'}).replayed,false);
+  } finally {probe.close();store.close();}
+});

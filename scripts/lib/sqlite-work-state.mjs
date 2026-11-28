@@ -99,35 +99,85 @@ export async function openSqliteWorkState(filename, { initialize = false, readOn
     const close=()=>db.close();
     if(readOnly)return Object.freeze({read,close});
     const event = db.prepare('SELECT kind, key, revision, input_digest FROM work_event WHERE operation=?');
+    const companionScan = db.prepare('SELECT operation FROM work_event WHERE operation>=? AND operation<? ORDER BY operation LIMIT 64');
     const insert = db.prepare('INSERT INTO work_record(kind,key,revision,value) VALUES (?,?,?,?)');
     const replace = db.prepare('UPDATE work_record SET revision=?,value=? WHERE kind=? AND key=? AND revision=?');
     const append = db.prepare('INSERT INTO work_event(operation,kind,key,revision,input_digest) VALUES (?,?,?,?,?)');
+    const validOperation = operation => typeof operation === 'string' && identifier.test(operation);
+    function prepareChange({kind,key,expectedRevision,value}={}) {
+      coordinate(kind,key);
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision >= Number.MAX_SAFE_INTEGER)
+        throw fail('SQLITE_STATE_INVALID','invalid expected revision');
+      return {kind,key,expectedRevision,revision:expectedRevision+1,payload:JSON.stringify(stable(value))};
+    }
+    function requireRevision({kind,key,expectedRevision}) {
+      if ((select.get(kind,key)?.revision ?? 0) !== expectedRevision)
+        throw fail('SQLITE_STATE_STALE','work-state revision changed');
+    }
+    function apply({kind,key,expectedRevision,revision,payload},operation,digest) {
+      if (expectedRevision===0) insert.run(kind,key,revision,payload);
+      else if (replace.run(revision,payload,kind,key,expectedRevision).changes!==1)
+        throw fail('SQLITE_STATE_STALE','work-state revision changed');
+      append.run(operation,kind,key,revision,digest);
+    }
+    const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    // Hash the entire public ID to delimit its private namespace even when the ID contains ':'.
+    const batchPrefix=operation=>'@batch:'+hash(operation)+':';
+    const companions=prefix=>companionScan.all(prefix,prefix+'~');
     return Object.freeze({
       read,
-      commit({ kind, key, expectedRevision, operation, value }) {
-        coordinate(kind, key);
-        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision >= Number.MAX_SAFE_INTEGER
-          || typeof operation !== 'string' || !identifier.test(operation)) {
-          throw fail('SQLITE_STATE_INVALID', 'invalid expected revision or operation ID');
-        }
-        const payload = JSON.stringify(stable(value));
-        const digest = createHash('sha256').update(JSON.stringify([kind, key, expectedRevision, payload])).digest('hex');
-        return transaction(db, () => {
-          const prior = event.get(operation);
+      commit({kind,key,expectedRevision,operation,value}) {
+        if (!validOperation(operation)) throw fail('SQLITE_STATE_INVALID','invalid operation ID');
+        const change=prepareChange({kind,key,expectedRevision,value});
+        // Preserve the persisted single-record operation digest and replay result.
+        const digest=hash([kind,key,expectedRevision,change.payload]);
+        return transaction(db,()=>{
+          const prior=event.get(operation);
           if (prior) {
-            if (prior.input_digest !== digest) throw fail('SQLITE_STATE_OPERATION_CONFLICT', 'operation ID is already bound to different input');
-            return { operation, revision: prior.revision, replayed: true };
+            if (prior.input_digest!==digest) throw fail('SQLITE_STATE_OPERATION_CONFLICT','operation ID is already bound to different input');
+            if(companions(batchPrefix(operation)).length) throw fail('SQLITE_STATE_INVALID','batch replay evidence is incomplete');
+            return {operation,revision:prior.revision,replayed:true};
           }
-          const revision = expectedRevision + 1;
-          if ((select.get(kind, key)?.revision ?? 0) !== expectedRevision) {
-            throw fail('SQLITE_STATE_STALE', 'work-state revision changed');
+          if(companions(batchPrefix(operation)).length) throw fail('SQLITE_STATE_INVALID','batch replay evidence is incomplete');
+          requireRevision(change);
+          apply(change,operation,digest);
+          return {operation,revision:change.revision,replayed:false};
+        });
+      },
+      commitBatch({operation,changes}) {
+        if (!validOperation(operation) || !Array.isArray(changes) || changes.length<2 || changes.length>64)
+          throw fail('SQLITE_STATE_INVALID','expected an operation ID and 2–64 changes');
+        const plan=Array.from(changes,change=>{
+          if (!change || typeof change!=='object') throw fail('SQLITE_STATE_INVALID','invalid batch change');
+          return prepareChange(change);
+        });
+        if (new Set(plan.map(({kind,key})=>kind+':'+key)).size!==plan.length)
+          throw fail('SQLITE_STATE_INVALID','batch coordinates must be distinct');
+        const digest=hash(['work-state/batch/1',plan.map(({kind,key,expectedRevision,payload})=>[kind,key,expectedRevision,payload])]);
+        // The first event reserves the public operation ID. Other IDs start outside the
+        // public identifier grammar and cannot collide with existing single-record events.
+        const prefix=batchPrefix(operation);
+        const eventId=index=>index===0?operation:prefix+index;
+        const revisions=plan.map(({kind,key,revision})=>({kind,key,revision}));
+        return transaction(db,()=>{
+          const prior=event.get(operation);
+          const related=companions(prefix);
+          if (prior) {
+            if (prior.input_digest!==digest) throw fail('SQLITE_STATE_OPERATION_CONFLICT','operation ID is already bound to different input');
+            if (related.length!==plan.length-1) throw fail('SQLITE_STATE_INVALID','batch replay evidence is incomplete');
+            for(const [index,change] of plan.entries()){
+              const record=event.get(eventId(index));
+              if(!record || record.kind!==change.kind || record.key!==change.key ||
+                 record.revision!==change.revision || record.input_digest!==digest)
+                throw fail('SQLITE_STATE_INVALID','batch replay evidence is incomplete');
+            }
+            return {operation,revisions,replayed:true};
           }
-          if (expectedRevision === 0) insert.run(kind, key, revision, payload);
-          else if (replace.run(revision, payload, kind, key, expectedRevision).changes !== 1) {
-            throw fail('SQLITE_STATE_STALE', 'work-state revision changed');
-          }
-          append.run(operation, kind, key, revision, digest);
-          return { operation, revision, replayed: false };
+          if(related.length)
+            throw fail('SQLITE_STATE_INVALID','batch replay evidence is incomplete');
+          for(const change of plan) requireRevision(change);
+          for(const [index,change] of plan.entries()) apply(change,eventId(index),digest);
+          return {operation,revisions,replayed:false};
         });
       },
       close,

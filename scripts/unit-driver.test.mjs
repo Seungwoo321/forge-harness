@@ -257,8 +257,8 @@ test('unit start stops on POLICY_UNSET, then replays the same request after poli
   const confirmed = result(await runPolicyCli([
     'policy', 'set', '--level', 'project', '--draft', draftPath,
     '--state-root', stateRoot, '--project-root', root,
-  ], { cwd: root, adapters }));
-  assert.equal(confirmed.code, 0);
+  ], { cwd: root, adapters: {...adapters,stateLock:createAdapters().stateLock} }));
+  assert.equal(confirmed.code, 0, confirmed.error ?? confirmed.message);
 
   const started = result(await runUnitCli(args, { cwd: root, stateRoot, adapters }));
   const record = await store.read(startedUnit);

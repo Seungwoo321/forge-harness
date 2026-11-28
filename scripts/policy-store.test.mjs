@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, mkdir, link, writeFile, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -87,4 +87,77 @@ test('AC-1 AC-2 root-cause continuation is confirmed explicitly and retains nume
   const override = await resolveStoredPolicy({ stateRoot, projectRoot, user: { retry: { onExhaustion: 'stop' } } });
   assert.equal(override.policySources['retry.onExhaustion'], 'user');
   assert.equal(override.policy.retry.onExhaustion, 'stop');
+});
+
+
+test('explicit-root CLI refuses a held native policy write and succeeds after the exact lock releases',async t=>{
+ const f=await fixture(t);
+ await setPolicy({...f,level:'project',draft:{goal:{class:'task'}}});
+ const draft=path.join(f.root,'draft.json');
+ await writeFile(draft,JSON.stringify({goal:{class:'product-live'}}));
+ const args=['policy','set','--level','project','--state-root',f.stateRoot,'--project-root',f.projectRoot,
+  '--draft',draft,'--change','--reason','verified test change','--user-input-ref','fixture:approved'];
+ const lock=await f.adapters.stateLock(path.join(f.stateRoot,'.policy-write.guard'),{wait:false});
+ try{
+  const before=await readFile(path.join(f.stateRoot,'policy.json'));
+  const busy=JSON.parse((await runPolicyCli(args,{adapters:f.adapters})).split('RESULT ')[1]);
+  assert.equal(busy.error,'POLICY_WRITER_BUSY');
+  assert.deepEqual(await readFile(path.join(f.stateRoot,'policy.json')),before);
+  await assert.rejects(readFile(path.join(f.stateRoot,'policy-changes.ndjson')),{code:'ENOENT'});
+ }finally{await lock.close();}
+ const saved=JSON.parse((await runPolicyCli(args,{adapters:f.adapters})).split('RESULT ')[1]);
+ assert.equal(saved.code,0);
+ const audit=JSON.parse(await readFile(path.join(f.stateRoot,'policy-changes.ndjson'),'utf8'));
+ assert.equal(audit.before.goal.class,'task');
+ assert.equal(audit.after.goal.class,'product-live');
+});
+
+test('a shared global destination has the same writer lock across explicit state roots and aliases',async t=>{
+ const f=await fixture(t);
+ const globalRoot=path.join(f.root,'global'),alias=path.join(f.root,'global-alias'),stateRoot=path.join(f.root,'other');
+ await setPolicy({...f,level:'global',globalRoot,draft:{goal:{class:'task'}}});
+ await symlink(globalRoot,alias);
+ const lock=await f.adapters.stateLock(path.join(globalRoot,'work-state','.policy-write.guard'),{wait:false});
+ const change={...f,stateRoot,level:'global',globalRoot:alias,change:true,reason:'fixture',userInputRef:'fixture:approved',draft:{goal:{class:'product-live'}}};
+ try{
+  await assert.rejects(setPolicy(change),{code:'POLICY_WRITER_BUSY'});
+  await assert.rejects(readFile(path.join(stateRoot,'policy-changes.ndjson')),{code:'ENOENT'});
+  // The failed two-lock acquisition released any earlier audit lock.
+  const auditLock=await f.adapters.stateLock(path.join(stateRoot,'.policy-write.guard'),{wait:false});
+  await auditLock.close();
+ }finally{await lock.close();}
+ await setPolicy(change);
+ const audit=JSON.parse(await readFile(path.join(stateRoot,'policy-changes.ndjson'),'utf8'));
+ assert.equal(audit.before.goal.class,'task');
+});
+
+test('a symlink at the policy writer lock is denied instead of following it',async t=>{
+ const f=await fixture(t);
+ await mkdir(f.stateRoot,{recursive:true});
+ const foreign=path.join(f.root,'foreign');
+ await writeFile(foreign,'untouched');
+ await symlink(foreign,path.join(f.stateRoot,'.policy-write.guard'));
+ await assert.rejects(setPolicy({...f,level:'project',draft:{goal:{class:'task'}}}),{code:'POLICY_LOCK_INVALID'});
+ assert.equal(await readFile(foreign,'utf8'),'untouched');
+});
+
+
+test('an aliased audit leaf is rejected before publication and cannot write outside the held domain',async t=>{
+ const f=await fixture(t);
+ await setPolicy({...f,level:'project',draft:{goal:{class:'task'}}});
+ const policy=path.join(f.stateRoot,'policy.json'), audit=path.join(f.stateRoot,'policy-changes.ndjson'), foreign=path.join(f.root,'foreign');
+ await writeFile(foreign,'independent audit');
+ const before=await readFile(policy);
+ const change={...f,level:'project',change:true,reason:'fixture',userInputRef:'fixture:approved',draft:{goal:{class:'product-live'}}};
+ for(const alias of [symlink,link]){
+  await alias(foreign,audit);
+  await assert.rejects(setPolicy(change),{code:'POLICY_WRITER_INVALID_FILE'});
+  assert.deepEqual(await readFile(policy),before);
+  assert.equal(await readFile(foreign,'utf8'),'independent audit');
+  await rm(audit);
+ }
+ await rm(policy);
+ await symlink(foreign,policy);
+ await assert.rejects(setPolicy(change),{code:'POLICY_WRITER_INVALID_FILE'});
+ assert.equal(await readFile(foreign,'utf8'),'independent audit');
 });

@@ -55,6 +55,19 @@ function packet(job,revision,maxPacketBytes) {
  return {json,bytes,digest:digest(json)};
 }
 
+export function projectFreshJobStartup({store,maxPacketBytes=4096,jobId,operation,worker}){
+  if(!store || typeof store.read!=='function' || !identity(jobId) || !identity(operation) ||
+    !Number.isSafeInteger(maxPacketBytes) || maxPacketBytes<256 || maxPacketBytes>16384)
+   fail('FRESH_JOB_INVALID','a bounded startup projection and valid binding are required');
+  const record=store.read('receipt','fresh-job:'+jobId), value=record?.value;
+  if(value?.schema!==schema || value.operation!==operation || !['worker-bound','acknowledged'].includes(value.phase))
+   fail('FRESH_JOB_NOT_BOUND','no matching reserved and bound startup exists');
+  const binding=assertWorker(worker,value.job);
+  if(binding.sessionId!==value.binding.sessionId || binding.runtime!==value.binding.runtime)
+   fail('FRESH_JOB_WORKER_INVALID','startup does not match the observed worker');
+  return packet(value.job,value.jobRevision,maxPacketBytes);
+ }
+
 export function createFreshJobLifecycle({store,maxPacketBytes=4096}) {
  if(!store || typeof store.read!=='function' || typeof store.commit!=='function' ||
    !Number.isSafeInteger(maxPacketBytes) || maxPacketBytes<256 || maxPacketBytes>16384)
@@ -63,15 +76,7 @@ export function createFreshJobLifecycle({store,maxPacketBytes=4096}) {
  function commit(jobId,expectedRevision,operation,value){
   return store.commit({kind:'receipt',key:'fresh-job:'+jobId,expectedRevision,operation,value});
  }
- function projectStartup({jobId,operation,worker}){
-  const record=read(jobId), value=record?.value;
-  if(value?.schema!==schema || value.operation!==operation || !['worker-bound','acknowledged'].includes(value.phase))
-   fail('FRESH_JOB_NOT_BOUND','no matching reserved and bound startup exists');
-  const binding=assertWorker(worker,value.job);
-  if(binding.sessionId!==value.binding.sessionId || binding.runtime!==value.binding.runtime)
-   fail('FRESH_JOB_WORKER_INVALID','startup does not match the observed worker');
-  return packet(value.job,value.jobRevision,maxPacketBytes);
- }
+ const projectStartup=request=>projectFreshJobStartup({...request,store,maxPacketBytes});
  return Object.freeze({
   async launch({input,operation,observeSource,adapter}){
    if(input===null)return {phase:'parked'};

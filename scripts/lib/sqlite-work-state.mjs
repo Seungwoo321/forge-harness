@@ -36,9 +36,9 @@ function transaction(db, body) {
   }
 }
 
-export async function openSqliteWorkState(filename, { initialize = false, busyMs = 750 } = {}) {
+export async function openSqliteWorkState(filename, { initialize = false, readOnly = false, busyMs = 750 } = {}) {
   if (typeof filename !== 'string' || !path.isAbsolute(filename)
-    || typeof initialize !== 'boolean' || !Number.isInteger(busyMs) || busyMs < 0 || busyMs > 5000) {
+    || typeof initialize !== 'boolean' || typeof readOnly !== 'boolean' || (initialize && readOnly) || !Number.isInteger(busyMs) || busyMs < 0 || busyMs > 5000) {
     throw fail('SQLITE_STATE_INVALID', 'expected an absolute database path and a bounded busy timeout');
   }
   // SQLite file-URI flags are not available in early Node 22 releases. A path
@@ -61,9 +61,9 @@ export async function openSqliteWorkState(filename, { initialize = false, busyMs
   let db;
   try {
     const location = pathToFileURL(filename);
-    location.searchParams.set('mode', 'rw');
-    db = new DatabaseSync(location.href); // Must exist even if it disappeared after the file check.
-    db.exec(`PRAGMA busy_timeout = ${busyMs}; PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL`);
+    location.searchParams.set('mode', readOnly ? 'ro' : 'rw');
+    db = new DatabaseSync(location.href, {readOnly}); // Must exist even if it disappeared after the file check.
+    db.exec(`PRAGMA busy_timeout = ${busyMs}; PRAGMA trusted_schema = OFF;${readOnly ? ' PRAGMA query_only = ON' : ' PRAGMA synchronous = FULL'}`);
     if (initialize) transaction(db, () => db.exec(`
       PRAGMA application_id = ${applicationId};
       PRAGMA user_version = ${schemaVersion};
@@ -83,16 +83,19 @@ export async function openSqliteWorkState(filename, { initialize = false, busyMs
       throw fail('SQLITE_STATE_UNSUPPORTED', 'unexpected work-state database identity or schema version');
     }
     const select = db.prepare('SELECT revision, value FROM work_record WHERE kind=? AND key=?');
+    function read(kind, key) {
+      coordinate(kind, key);
+      const row = select.get(kind, key);
+      return row ? { revision: row.revision, value: JSON.parse(row.value) } : null;
+    }
+    const close=()=>db.close();
+    if(readOnly)return Object.freeze({read,close});
     const event = db.prepare('SELECT kind, key, revision, input_digest FROM work_event WHERE operation=?');
     const insert = db.prepare('INSERT INTO work_record(kind,key,revision,value) VALUES (?,?,?,?)');
     const replace = db.prepare('UPDATE work_record SET revision=?,value=? WHERE kind=? AND key=? AND revision=?');
     const append = db.prepare('INSERT INTO work_event(operation,kind,key,revision,input_digest) VALUES (?,?,?,?,?)');
     return Object.freeze({
-      read(kind, key) {
-        coordinate(kind, key);
-        const row = select.get(kind, key);
-        return row ? { revision: row.revision, value: JSON.parse(row.value) } : null;
-      },
+      read,
       commit({ kind, key, expectedRevision, operation, value }) {
         coordinate(kind, key);
         if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision >= Number.MAX_SAFE_INTEGER
@@ -119,7 +122,7 @@ export async function openSqliteWorkState(filename, { initialize = false, busyMs
           return { operation, revision, replayed: false };
         });
       },
-      close() { db.close(); },
+      close,
     });
   } catch (error) {
     db?.close();

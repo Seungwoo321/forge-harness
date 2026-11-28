@@ -83,16 +83,60 @@ export function createFreshJobLifecycle({store,maxPacketBytes=4096}) {
    const job=validatePlan(input);
    if(!identity(operation) || typeof observeSource!=='function' || typeof adapter?.startFresh!=='function')
     fail('FRESH_JOB_INVALID','a managed fresh-launch adapter and trusted source observer are required');
-   packet(job,1,maxPacketBytes);
+   const prior=read(job.jobId);
+   if(prior?.value?.operation===operation){
+    if(JSON.stringify(validatePlan(prior.value.job))!==JSON.stringify(job))
+     fail('SQLITE_STATE_OPERATION_CONFLICT','operation ID is already bound to different input');
+    return {phase:prior.value.phase,invoked:false};
+   }
+   if(prior && prior.value.phase!=='reselection-required')
+    fail('SQLITE_STATE_STALE','an existing active launch must be reconciled instead of replaced');
+   const expectedRevision=prior?.revision??0;
+   packet(job,expectedRevision+1,maxPacketBytes);
    if(!exactSource(await observeSource(job),job))fail('FRESH_JOB_SOURCE_STALE','design or baseline changed; reselect unfinished work');
    if(typeof adapter.preflight==='function')await adapter.preflight({worktree:job.worktree});
-   const reserved=commit(job.jobId,0,'fresh-start:'+operation,{schema,job,phase:'launch-intent',operation});
+   const intent={schema,job,phase:'launch-intent',operation,jobRevision:expectedRevision+1};
+   const reserved=commit(job.jobId,expectedRevision,'fresh-start:'+operation,intent);
    if(reserved.replayed)return {phase:read(job.jobId).value.phase,invoked:false};
-   // Late drift or an ambiguous adapter failure leaves a durable intent for reconciliation, not automatic relaunch.
-   if(!exactSource(await observeSource(job),job))fail('FRESH_JOB_SOURCE_STALE','source drift after reservation; reconcile recorded intent');
-   const binding=assertWorker(await adapter.startFresh({jobId:job.jobId,operation,worktree:job.worktree}),job);
-   commit(job.jobId,reserved.revision,'fresh-worker:'+operation,{schema,job,phase:'worker-bound',operation,binding,jobRevision:reserved.revision});
+   if(!exactSource(await observeSource(job),job)){
+    commit(job.jobId,reserved.revision,'fresh-park:'+operation,{...intent,phase:'reselection-required',reason:'source-drift'});
+    fail('FRESH_JOB_SOURCE_STALE','source drift before dispatch; reselect unfinished work');
+   }
+   // The dispatch CAS is the single commit after which dispatch becomes ambiguous.
+   // A process interrupted beforehand can safely be cancelled by an exclusive revision update.
+   const dispatchDigest=digest(JSON.stringify([job,operation,reserved.revision]));
+   const dispatch={...intent,phase:'dispatch-intent',dispatchDigest};
+   const submitted=commit(job.jobId,reserved.revision,'fresh-dispatch:'+operation,dispatch);
+   if(submitted.replayed)return {phase:read(job.jobId).value.phase,invoked:false};
+   const binding=assertWorker(await adapter.startFresh({jobId:job.jobId,operation,worktree:job.worktree,dispatchDigest}),job);
+   commit(job.jobId,submitted.revision,'fresh-worker:'+operation,{...dispatch,phase:'worker-bound',binding});
    return {phase:'worker-bound',invoked:true};
+  },
+  async reconcile({jobId,operation,observeSource,adapter}){
+   if(!identity(jobId)||!identity(operation))fail('FRESH_JOB_INVALID','exact reservation coordinates are required');
+   const record=read(jobId),value=record?.value;
+   if(value?.schema!==schema || value.operation!==operation)fail('FRESH_JOB_NOT_BOUND','no exact recorded launch exists');
+   if(value.phase==='launch-intent'){
+    // Old experimental rows without jobRevision predate the dispatch boundary and stay ambiguous.
+    if(value.jobRevision!==record.revision)return {phase:'unresolved',invoked:false};
+    commit(jobId,record.revision,'fresh-cancel:'+operation,{...value,phase:'reselection-required',reason:'cancelled-before-dispatch'});
+    return {phase:'reselection-required',invoked:false};
+   }
+   if(value.phase!=='dispatch-intent')return {phase:value.phase,invoked:false};
+   if(typeof observeSource!=='function'||typeof adapter?.observeLaunch!=='function')
+    return {phase:'unresolved',invoked:false};
+   if(!exactSource(await observeSource(value.job),value.job))
+    return {phase:'unresolved',invoked:false};
+   const proof=await adapter.observeLaunch({jobId,operation,dispatchDigest:value.dispatchDigest,worktree:value.job.worktree});
+   if(proof?.state!=='observed')return {phase:'unresolved',invoked:false};
+   if(proof.jobId!==jobId || proof.operation!==operation || proof.dispatchDigest!==value.dispatchDigest
+      || typeof proof.proofDigest!=='string' || !/^sha256:[a-f0-9]{64}$/.test(proof.proofDigest))
+    fail('FRESH_JOB_RECONCILIATION_INVALID','observation does not prove the exact launch dispatch');
+   const binding=assertWorker(proof.worker,value.job);
+   if(!exactSource(await observeSource(value.job),value.job))
+    return {phase:'unresolved',invoked:false};
+   commit(jobId,record.revision,'fresh-recover:'+operation,{...value,phase:'worker-bound',binding,recoveryDigest:proof.proofDigest});
+   return {phase:'worker-bound',invoked:false};
   },
   projectStartup,
   acknowledge({jobId,operation,worker,packetDigest}){

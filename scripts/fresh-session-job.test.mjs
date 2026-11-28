@@ -29,7 +29,7 @@ test('a fresh separate worker sees the bounded registered job, then acknowledgme
  const f=await fixture(t);
  let child, replies=[];
  const adapter={startFresh:async()=>{
-  assert.equal(f.lifecycle.inspect(f.input.jobId).phase,'launch-intent');
+  assert.equal(f.lifecycle.inspect(f.input.jobId).phase,'dispatch-intent');
   child=spawn(process.execPath,['--input-type=module','-e',`
    import { createHash } from 'node:crypto';
    process.send({pid:process.pid});
@@ -80,7 +80,7 @@ test('stale source and missing actionable work do not start a worker; uncertain 
  assert.equal(f.lifecycle.inspect(f.input.jobId),null);
  await assert.rejects(f.lifecycle.launch({...f,adapter}),/ambiguous termination/);
  const retry=await f.lifecycle.launch({...f,adapter});
- assert.deepEqual(retry,{phase:'launch-intent',invoked:false});
+ assert.deepEqual(retry,{phase:'dispatch-intent',invoked:false});
  await assert.rejects(f.lifecycle.launch({...f,operation:'different',adapter}),{code:'SQLITE_STATE_STALE'});
  assert.equal(calls,1);
 });
@@ -92,7 +92,7 @@ test('late drift, invalid identity and oversized mandatory packet fail without s
  await assert.rejects(createFreshJobLifecycle({store:f.store,maxPacketBytes:256}).launch({...f,adapter}),{code:'FRESH_JOB_PACKET_TOO_LARGE'});
  await assert.rejects(f.lifecycle.launch({...f,input:{...f.input,jobId:'arbitrary-alias'},adapter}),{code:'FRESH_JOB_INVALID'});
  await assert.rejects(f.lifecycle.launch({...f,adapter,observeSource:async()=>++observed===1 ? f.input : null}),{code:'FRESH_JOB_SOURCE_STALE'});
- assert.equal(f.lifecycle.inspect(f.input.jobId).phase,'launch-intent');
+ assert.equal(f.lifecycle.inspect(f.input.jobId).phase,'reselection-required');
  assert.equal(started,0);
  assert.throws(()=>f.lifecycle.projectStartup({jobId:f.input.jobId,operation:f.operation,worker:f.worker}),{code:'FRESH_JOB_NOT_BOUND'});
 });
@@ -110,7 +110,7 @@ test('concurrent launch requests across database connections dispatch the one re
   await invoked;
   try{
    const lifecycle=createFreshJobLifecycle({store:other});
-   assert.deepEqual(await lifecycle.launch({...f,adapter}),{phase:'launch-intent',invoked:false});
+   assert.deepEqual(await lifecycle.launch({...f,adapter}),{phase:'dispatch-intent',invoked:false});
    assert.equal(calls,1);
   }finally{releaseWorker();}
   assert.deepEqual(await first,{phase:'worker-bound',invoked:true});
@@ -123,4 +123,61 @@ test('a managed host preflight denial cannot reserve or start an untrusted job',
  const adapter={preflight:async()=>{throw Error('untrusted hook');},startFresh:()=>assert.fail('must not start')};
  await assert.rejects(f.lifecycle.launch({...f,adapter}),/untrusted hook/);
  assert.equal(f.lifecycle.inspect(f.input.jobId),null);
+});
+
+test('cross-connection cancellation fences the originally reserved caller before dispatch and permits reselection',async t=>{
+ const f=await fixture(t);
+ const connection=await openSqliteWorkState(f.filename);
+ t.after(()=>connection.close());
+ const other=createFreshJobLifecycle({store:connection});
+ let observeCalls=0,calls=0,held,release;
+ const hasReachedSourceCheck=new Promise(resolve=>{held=resolve;});
+ const resume=new Promise(resolve=>{release=resolve;});
+ const first=f.lifecycle.launch({...f,observeSource:async()=>{
+  if(++observeCalls===2){held();await resume;}
+  return f.input;
+ },adapter:{startFresh:async()=>{calls++;return f.worker;}}});
+ await hasReachedSourceCheck;
+ const exact={jobId:f.input.jobId,operation:f.operation};
+ try{
+  assert.deepEqual(await other.reconcile(exact),{phase:'reselection-required',invoked:false});
+  assert.equal(other.inspect(f.input.jobId).receipt,null);
+ }finally{release();}
+ await assert.rejects(first,{code:'SQLITE_STATE_STALE'});
+ assert.equal(calls,0);
+ const updated={...f.input,base:{...f.input.base,commit:'c'.repeat(40)}};
+ const request={...f,input:updated,operation:'reselect',observeSource:async()=>updated,
+  adapter:{startFresh:async()=>{calls++;return f.worker;}}};
+ assert.deepEqual(await other.launch(request),{phase:'worker-bound',invoked:true});
+ const packet=other.projectStartup({...exact,operation:'reselect',worker:f.worker});
+ assert.equal(JSON.parse(packet.json).base.commit,updated.base.commit);
+ assert.equal(JSON.parse(packet.json).revision,3);
+ await assert.rejects(other.launch({...f,adapter:request.adapter}),{code:'SQLITE_STATE_STALE'});
+ assert.equal(calls,1);
+});
+
+test('an interrupted dispatch stays unresolved until exact independently observed worker binding',async t=>{
+ const f=await fixture(t);
+ let dispatchContext,started=0;
+ await assert.rejects(f.lifecycle.launch({...f,adapter:{startFresh:async request=>{
+  dispatchContext=request;started++;throw Error('observed spawn response lost');
+ }}}),/response lost/);
+ const store=await openSqliteWorkState(f.filename);
+ t.after(()=>store.close());
+ const recovery=createFreshJobLifecycle({store});
+ const exact={jobId:f.input.jobId,operation:f.operation,observeSource:f.observeSource};
+ const observation={...dispatchContext,state:'observed',worker:f.worker,proofDigest:'sha256:'+'e'.repeat(64)};
+ const observe=record=>({observeLaunch:async()=>record,startFresh:()=>assert.fail('reconcile must never launch')});
+ assert.deepEqual(await recovery.reconcile(exact),{phase:'unresolved',invoked:false});
+ assert.deepEqual(await recovery.reconcile({...exact,adapter:observe({state:'not-found'})}),{phase:'unresolved',invoked:false});
+ await assert.rejects(recovery.reconcile({...exact,adapter:observe({...observation,dispatchDigest:'wrong'})}),{code:'FRESH_JOB_RECONCILIATION_INVALID'});
+ await assert.rejects(recovery.reconcile({...exact,adapter:observe({...observation,worker:{...f.worker,source:'resume'}})}),
+  {code:'FRESH_JOB_WORKER_INVALID'});
+ assert.deepEqual(await recovery.reconcile({...exact,observeSource:async()=>null,adapter:observe(observation)}),{phase:'unresolved',invoked:false});
+ assert.deepEqual(await recovery.reconcile({...exact,adapter:observe(observation)}),{phase:'worker-bound',invoked:false});
+ assert.deepEqual(await recovery.reconcile(exact),{phase:'worker-bound',invoked:false});
+ const packet=recovery.projectStartup({...exact,worker:f.worker});
+ assert.ok(JSON.parse(packet.json).nextAction);
+ assert.equal(recovery.inspect(f.input.jobId).receipt,null);
+ assert.equal(started,1);
 });

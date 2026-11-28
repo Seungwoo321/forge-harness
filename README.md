@@ -15,7 +15,7 @@ Run development work through scope → implementation → deterministic gates �
 
 ## 준비
 
-Node.js **22 이상**, Git, 플러그인 명령을 지원하는 Claude Code 또는 Codex가 필요하다. 목표 저장소의 프로세스 잠금은 macOS의 `lockf`, Linux의 `flock`, Windows의 PowerShell을 사용한다. 게이트 명령은 격리 사본에서 실행되며 macOS는 시스템 `sandbox-exec`, Linux는 Bubblewrap(`bwrap`)이 필요하다. 격리 수단이 없으면 게이트를 통과로 기록하지 않는다. 런타임 Node 의존성은 없다. 개발 검증에만 pnpm을 쓴다. 호스트의 모델 사용에는 해당 호스트의 로그인·구독 또는 API 설정이 필요하다.
+Node.js **22.15 이상(22.x) 또는 24 이상**, Git, 플러그인 명령을 지원하는 Claude Code 또는 Codex가 필요하다. 목표 저장소의 프로세스 잠금은 macOS의 `lockf`, Linux의 `flock`, Windows의 PowerShell을 사용한다. 게이트 명령은 격리 사본에서 실행되며 macOS는 시스템 `sandbox-exec`, Linux는 Bubblewrap(`bwrap`)이 필요하다. 격리 수단이 없으면 게이트를 통과로 기록하지 않는다. 런타임 Node 의존성은 없다. 개발 검증에만 pnpm을 쓴다. 호스트의 모델 사용에는 해당 호스트의 로그인·구독 또는 API 설정이 필요하다.
 
 이 패키지는 제어면과 스킬을 제공한다. 정책·scope·implement 입력 생성은 바로 실행한다. 전체 게이트·전달·세션 전환은 사용 환경의 [런타임 어댑터](docs/runtime-adapters.md)를 명시적으로 연결한다.
 

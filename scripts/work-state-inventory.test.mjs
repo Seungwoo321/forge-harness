@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { effectArgsDigest } from './lib/approvals.mjs';
 import { prepareEffect } from './lib/policy.mjs';
 import { createContinuityStore } from './lib/continuity-store.mjs';
 import { createLedgerStore } from './lib/ledger.mjs';
@@ -170,4 +171,52 @@ test('unrecognized, incomplete and retryable results are retained rather than co
   [4,'ambiguous-result','completed'],[5,'ambiguous-result','completed']]);
  assert.equal(observed.omitted.terminalEffects,1);
  assert.doesNotMatch(JSON.stringify(observed),/private typo/);
+});
+
+
+test('read-only custody inventory keeps watches without pending receipts and closed review dependencies visible',async t=>{
+ const {root,write}=await fixture(t);
+ const owner={unit:'active',private:'DO_NOT_PRINT'};
+ await write('goals/project/goal.json',{...goal('project','active',['active']),adoptions:[owner]});
+ await write('units/active/unit.json',unit('active','Implementing',{continuity:{goalId:'project'},targetUnit:'finished'}));
+ await write('units/finished/unit.json',unit('finished','Closed',{targetUnit:'earlier',retryResumptions:[{private:'DO_NOT_PRINT'}]}));
+ await write('units/earlier/unit.json',unit('earlier','Closed'));
+ const watch={unit:'active',goalId:'project',stateRoot:root,custodyDigest:effectArgsDigest(owner)};
+ await write('watches/store.json',{schema:'harness.watches/1',runner:{private:'DO_NOT_PRINT'},watches:[
+  {...watch,id:'paused',status:'paused'},
+  {...watch,id:'live',status:'active'},
+  {...watch,id:'held',status:'HOLD',custodyDigest:effectArgsDigest({stale:true})},
+ ]});
+ await write('watches/.runner.lock','private');
+ const observed=await inventoryLegacyWorkState(root);
+ assert.deepEqual(observed.locks,[{record:'watches',lock:'.runner.lock'}]);
+ assert.deepEqual(observed.liveWatches.map(({watch,status,binding})=>[watch,status,binding]),[
+  ['held','HOLD','unverified'],['live','active','custody-digest-matched'],['paused','paused','custody-digest-matched']]);
+ assert.deepEqual(observed.pendingWatches,[]);
+ assert.deepEqual(observed.closedDependencies.map(({id})=>id),['finished','earlier']);
+ assert.equal(observed.watchRunnerPresent,true);
+ assert.deepEqual(observed.priorReceiptDomains,[{record:'goals/project',domain:'adoptions',count:1},
+  {record:'units/finished',domain:'retryResumptions',count:1}]);
+ await write('goals/project/goal.json',{...goal('project','active',['active']),adoptions:[false]});
+ await assert.rejects(inventoryLegacyWorkState(root),/invalid legacy reconciliation domain: adoptions/);
+ assert.doesNotMatch(JSON.stringify(observed),/DO_NOT_PRINT/);
+});
+
+test('cause registry and acceptance lock change the seal, but never establish a writer fence',async t=>{
+ const {root,write}=await fixture(t);
+ await write('units/active/unit.json',unit('active','Implementing'));
+ const initial=await inventoryLegacyWorkState(root);
+ await write('causes.json',{opaque:'DO_NOT_PRINT'});
+ await write('causes.json.lock','private');
+ await write('units/active/.goal-acceptance.lock','private');
+ await write('units/active/.ledger.lock.guard','private');
+ const inventory=await inventoryLegacyWorkState(root);
+ assert.equal(inventory.causeRegistryPresent,true);
+ assert.notEqual(inventory.sourceSeal,initial.sourceSeal);
+ assert.deepEqual(inventory.locks,[{record:'causes.json',lock:'causes.json.lock'},
+  {record:'units/active',lock:'.goal-acceptance.lock'},{record:'units/active',lock:'.ledger.lock.guard'}]);
+ assert.equal(inventory.authority,'legacy-files-unchanged');
+ assert.doesNotMatch(JSON.stringify(inventory),/DO_NOT_PRINT/);
+ await write('causes.json',[]);
+ await assert.rejects(inventoryLegacyWorkState(root),/invalid cause registry/);
 });

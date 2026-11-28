@@ -116,3 +116,11 @@ test('concurrent launch requests across database connections dispatch the one re
   assert.deepEqual(await first,{phase:'worker-bound',invoked:true});
  }finally{other.close();}
 });
+
+
+test('a managed host preflight denial cannot reserve or start an untrusted job',async t=>{
+ const f=await fixture(t);
+ const adapter={preflight:async()=>{throw Error('untrusted hook');},startFresh:()=>assert.fail('must not start')};
+ await assert.rejects(f.lifecycle.launch({...f,adapter}),/untrusted hook/);
+ assert.equal(f.lifecycle.inspect(f.input.jobId),null);
+});

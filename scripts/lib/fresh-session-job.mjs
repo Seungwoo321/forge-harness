@@ -80,6 +80,7 @@ export function createFreshJobLifecycle({store,maxPacketBytes=4096}) {
     fail('FRESH_JOB_INVALID','a managed fresh-launch adapter and trusted source observer are required');
    packet(job,1,maxPacketBytes);
    if(!exactSource(await observeSource(job),job))fail('FRESH_JOB_SOURCE_STALE','design or baseline changed; reselect unfinished work');
+   if(typeof adapter.preflight==='function')await adapter.preflight({worktree:job.worktree});
    const reserved=commit(job.jobId,0,'fresh-start:'+operation,{schema,job,phase:'launch-intent',operation});
    if(reserved.replayed)return {phase:read(job.jobId).value.phase,invoked:false};
    // Late drift or an ambiguous adapter failure leaves a durable intent for reconciliation, not automatic relaunch.

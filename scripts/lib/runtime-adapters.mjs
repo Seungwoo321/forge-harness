@@ -4,12 +4,25 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { mkdir } from 'node:fs/promises';
 import { createAdapters } from './adapters.mjs';
 import { formatCliResult } from './report.mjs';
+import { inventoryLegacyWorkState } from './work-state-inventory.mjs';
 import { parseUnitArgs, runUnitCli } from './unit-driver.mjs';
 
 const operations = { git: ['inspectUnit'], gates: ['describe'], tracker: ['read', 'project'], effect: ['execute', 'verify'], checkpoint: ['createCheckpoint', 'inspectChanges'] };
 
 export async function runPublicUnitCli(argv, { cwd = process.cwd(), contractsDir } = {}) {
   try {
+    if(argv[0]==='work-state'){
+      const usage='Usage: work-state inventory --state-root <absolute-directory> (read-only; does not initialize or migrate SQLite)';
+      if(argv.length===2 && argv[1]==='--help')return formatCliResult({code:0,summary:usage});
+      if(argv.length!==4 || argv[1]!=='inventory' || argv[2]!=='--state-root' || !path.isAbsolute(argv[3]))return formatCliResult({code:2,summary:usage});
+      try {
+        const inventory=await inventoryLegacyWorkState(argv[3]);
+        return formatCliResult({code:0,summary:'Observed legacy work state without writes',details:{inventory}});
+      } catch(error) {
+        const failure=error.code==='ENOENT'?'WORK_STATE_INVENTORY_ROOT_MISSING':error.code??'WORK_STATE_INVENTORY_INVALID';
+        return formatCliResult({code:4,summary:'Legacy work-state observation failed',details:{error:failure}});
+      }
+    }
     const { options, positional } = parseUnitArgs(argv);
     if (positional[0] === 'unit' && positional[1] === 'watch') return await runWatchCli({positional,options,cwd});
     const core = createAdapters({ repositoryRoot: cwd });

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { verifyCodexHookDeployment } from './codex-hook-deployment.mjs';
 
 const sha=/^sha256:[a-f0-9]{64}$/;
 const fail=(message,code='CODEX_FRESH_HOOK_UNVERIFIED')=>{throw Object.assign(new Error(message),{code});};
@@ -40,16 +41,21 @@ function threadIdentity(result,{cwd,formerSession,id}) {
 export function createCodexFreshStartAdapter({rpc,definition,formerSession}){
  if(typeof rpc!=='function' || typeof formerSession!=='string' || !formerSession)
   fail('owned App Server connection and previous session identity are required');
+ const reviewed=structuredClone(definition);
+ async function preflight(worktree) {
+  await verifyCodexHookDeployment({worktree,definition:reviewed});
+  return verifyCodexFreshHook(await rpc('hooks/list',{cwds:[worktree]}),{cwd:worktree,definition:reviewed});
+ }
  return Object.freeze({
-  async preflight({worktree}){
-   return verifyCodexFreshHook(await rpc('hooks/list',{cwds:[worktree]}),{cwd:worktree,definition});
-  },
+  preflight:({worktree})=>preflight(worktree),
   async startFresh({worktree}){
-   verifyCodexFreshHook(await rpc('hooks/list',{cwds:[worktree]}),{cwd:worktree,definition});
+   await preflight(worktree);
+   await verifyCodexHookDeployment({worktree,definition:reviewed});
    const sessionId=threadIdentity(await rpc('thread/start',{cwd:worktree,approvalPolicy:'never',sandbox:'read-only',ephemeral:true}),
     {cwd:worktree,formerSession});
    threadIdentity(await rpc('thread/read',{threadId:sessionId,includeTurns:false}),{cwd:worktree,formerSession,id:sessionId});
-   verifyCodexFreshHook(await rpc('hooks/list',{threadId:sessionId}),{cwd:worktree,definition});
+   verifyCodexFreshHook(await rpc('hooks/list',{threadId:sessionId}),{cwd:worktree,definition:reviewed});
+   await verifyCodexHookDeployment({worktree,definition:reviewed});
    return {runtime:'codex-app-server',sessionId,worktree,source:'startup'};
   },
  });

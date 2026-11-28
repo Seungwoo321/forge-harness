@@ -1,6 +1,7 @@
 import { prepareEffect, authorizeEffect, resolvePolicy } from './policy.mjs';
 import { selectExecutionPolicy } from './continuity-decision.mjs';
-import { mkdir, open, readFile, rename, readdir } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readFile, realpath, rename, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { effectArgsDigest as digest } from './approvals.mjs';
 import { goalOwner, nativeOwner } from './continuity-custody.mjs';
@@ -15,12 +16,16 @@ export const runnableWatches = watches => watches.some(watch => !terminal(watch)
 
 export function createWatchStore(stateRoot, io) {
   const directory = path.resolve(stateRoot, 'watches');
+  const lockFile = path.join(directory,'.store.lock');
   const file = path.join(directory, 'store.json');
+  const parse=bytes=>{
+    const value=JSON.parse(bytes);
+    if(value.schema!=='harness.watches/1'||!Array.isArray(value.watches))fail('invalid watch store');
+    return value;
+  };
   async function read() {
     try {
-      const value = JSON.parse(await readFile(file, 'utf8'));
-      if (value.schema !== 'harness.watches/1' || !Array.isArray(value.watches)) fail('invalid watch store');
-      return value;
+      return parse(await readFile(file,'utf8'));
     } catch (error) { if (error.code === 'ENOENT') return {schema:'harness.watches/1',watches:[],runner:null}; throw error; }
   }
   async function save(value) {
@@ -33,11 +38,67 @@ export function createWatchStore(stateRoot, io) {
   }
   async function transaction(action) {
     await mkdir(directory, {recursive:true});
-    const lock = await io.stateLock(path.join(directory,'.store.lock'), {wait:true});
+    const lock = await io.stateLock(lockFile, {wait:true});
     try { const data = await read(); return await action(data, async () => { lock.assertHeld(); await save(data); }); }
     finally { await lock.close(); }
   }
-  return {directory,read,transaction};
+  async function withWriterFence(action) {
+    const deny=message=>{throw Object.assign(new Error(message),{code:'WATCH_WRITER_FENCE_UNPROVEN'});};
+    if(typeof action!=='function'||!path.isAbsolute(stateRoot)||path.resolve(stateRoot)!==stateRoot)
+      deny('writer fence requires an explicit canonical watch state root');
+    async function anchors(){
+      if(await realpath(directory)!==directory)deny('watch store must not be a symbolic-link path');
+      const current=await Promise.all([stateRoot,directory,lockFile].map(name=>lstat(name,{bigint:true})));
+      if(!current[0].isDirectory()||!current[1].isDirectory()||!current[2].isFile()||current[2].nlink!==1n)
+        deny('watch store lock must be a non-aliased regular file inside its existing state root');
+      return current.map(file=>[file.dev,file.ino]);
+    }
+    // Match the lock used for each writer transaction. Merely observing its inode never grants a hold.
+    const expected=await anchors();
+    const lock=await io.stateLock(lockFile,{wait:false});
+    let active=true;
+    const assertHeld=async()=>{
+      if(!active)deny('watch writer fence is no longer active');
+      lock.assertHeld();
+      const current=await anchors();
+      if(expected.some(([dev,ino],index)=>dev!==current[index][0]||ino!==current[index][1]))
+        deny('watch store lock or directory changed while held');
+      lock.assertHeld();
+    };
+    try {
+      await assertHeld();
+      const result=await action(Object.freeze({assertHeld,read:async()=>{
+        await assertHeld();
+        let snapshot;
+        try{snapshot=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);}
+        catch(error){
+          if(['ELOOP','ENOENT'].includes(error.code))deny('existing non-aliased watch snapshot required');
+          throw error;
+        }
+        try{
+          const initial=await snapshot.stat({bigint:true});
+          if(!initial.isFile()||initial.nlink!==1n||initial.size>8n*1024n*1024n)
+            deny('watch snapshot must be one bounded regular file');
+          const bytes=Buffer.alloc(Number(initial.size));
+          let offset=0;
+          while(offset<bytes.length){
+            const {bytesRead}=await snapshot.read(bytes,offset,bytes.length-offset,offset);
+            if(!bytesRead)deny('watch snapshot changed while it was read');
+            offset+=bytesRead;
+          }
+          const current=await lstat(file,{bigint:true}), final=await snapshot.stat({bigint:true});
+          const same=observed=>observed.dev===initial.dev&&observed.ino===initial.ino&&observed.nlink===initial.nlink&&
+            observed.mtimeNs===initial.mtimeNs&&observed.ctimeNs===initial.ctimeNs&&observed.size===initial.size;
+          if(!same(current)||!same(final))deny('watch snapshot changed while it was read');
+          await assertHeld();
+          return parse(bytes.toString('utf8'));
+        }finally{await snapshot.close();}
+      }}));
+      await assertHeld();
+      return result;
+    } finally {active=false;await lock.close();}
+  }
+  return {directory,read,transaction,withWriterFence};
 }
 
 // Lock order: watch store -> recipient -> effect ledger -> unit -> goal. No lifecycle writer takes a watch lock.

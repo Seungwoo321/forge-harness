@@ -1094,3 +1094,7 @@ intent와 유한 예산을 먼저 영속 기록하고 수신자를 직렬화한�
 | 사용자 알림 | §8.10 대상 5종 | §8.10 대상 5종 | §8.10 대상 5종 |
 
 유형별 기본값은 모두 정책 필드로 바꿀 수 있다. 어느 경로·저장소가 어느 유형인지는 이 문서가 아니라 workspace·global 정책(`goal.defaults`)이 정한다.
+
+### Transactional work-state target
+
+The [work-state contract](work-state.md) specifies the SQLite authority, migration, and mandatory session boundary. The file paths above describe the v1 compatibility representation; the transition, evidence, and custody rules remain binding across representations.

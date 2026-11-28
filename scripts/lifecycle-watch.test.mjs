@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, link, writeFile, readFile, realpath, rename, rm, symlink, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAdapters } from './lib/adapters.mjs';
@@ -11,7 +11,7 @@ import { createWatchStore, registerWatch, changeWatch, tickWatches, cleanupWatch
 import { ensureWatchRunner, serveWatches } from './lib/lifecycle-watch-runner.mjs';
 
 async function fixture(t) {
-  const root = await mkdtemp(path.join(tmpdir(),'lifecycle-watch-'));
+  const root = await realpath(await mkdtemp(path.join(tmpdir(),'lifecycle-watch-')));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const stateRoot = path.join(root,'work-state'), account = path.join(root,'account');
   const units = createUnitStateStore(stateRoot), goals = createContinuityStore(stateRoot);
@@ -308,4 +308,68 @@ test('external scheduler roots survive restart with a different environment',asy
   await writeFile(path.join(external,'schedules','existing.json'),JSON.stringify({target:{type:'codex-queue',thread:'thread-1',home:f.account}}));
   const restarted = createWatchIO({env:{AGENT_SCHEDULER_HOME:path.join(f.root,'different-store')}});
   await assert.rejects(restarted.assertExclusive(await f.watch()),/external scheduler owns/);
+});
+
+
+test('native watch store fence excludes real transactions and cannot be used after release',async t=>{
+  const f=await fixture(t);
+  await f.add();
+  const store=createWatchStore(f.stateRoot,f.io);
+  let capability,changed=false;
+  let begin;
+  const attempting=new Promise(resolve=>{begin=resolve;});
+  const contenderIo={...f.io,stateLock:(file,options)=>{
+    begin();
+    return f.io.stateLock(file,options);
+  }};
+  let contender;
+  await store.withWriterFence(async fence=>{
+    capability=fence;
+    assert.equal((await fence.read()).watches[0].status,'active');
+    await assert.rejects(store.withWriterFence(()=>assert.fail('competing fence entered')),{code:'GOAL_LOCKED'});
+    contender=changeWatch({stateRoot:f.stateRoot,io:contenderIo,id:'watch',action:'pause'}).then(()=>{changed=true;});
+    await attempting;
+    assert.equal(changed,false);
+    assert.equal((await fence.read()).watches[0].status,'active');
+  });
+  await contender;
+  assert.equal(changed,true);
+  assert.equal((await f.watch()).status,'paused');
+  await assert.rejects(capability.read(),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
+});
+
+test('watch fence rejects missing and aliased roots and invalidates replaced lock evidence',async t=>{
+  const f=await fixture(t);
+  await f.add();
+  const store=createWatchStore(f.stateRoot,f.io);
+  await assert.rejects(createWatchStore(path.join(f.root,'missing'),f.io).withWriterFence(()=>assert.fail('missing root entered')),{code:'ENOENT'});
+  const alias=path.join(f.root,'alias');
+  await symlink(f.stateRoot,alias);
+  await assert.rejects(createWatchStore(alias,f.io).withWriterFence(()=>assert.fail('alias root entered')),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
+  await assert.rejects(store.withWriterFence(async fence=>{
+    const lock=path.join(store.directory,'.store.lock');
+    await rename(lock,lock+'.replaced');
+    await writeFile(lock,'');
+    await assert.rejects(fence.read(),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
+  }),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
+});
+
+
+test('fenced read rejects symlink, hardlink, missing and overlarge snapshots without changing legacy readers',async t=>{
+  const f=await fixture(t);
+  await f.add();
+  const store=createWatchStore(f.stateRoot,f.io),file=path.join(store.directory,'store.json');
+  const saved=path.join(f.root,'outside.json');
+  await rename(file,saved);
+  await symlink(saved,file);
+  assert.equal((await store.read()).watches[0].status,'active');
+  await assert.rejects(store.withWriterFence(fence=>fence.read()),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
+  await rm(file);
+  await link(saved,file);
+  await assert.rejects(store.withWriterFence(fence=>fence.read()),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
+  await rm(file);
+  await assert.rejects(store.withWriterFence(fence=>fence.read()),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
+  await rename(saved,file);
+  await truncate(file,8*1024*1024+1);
+  await assert.rejects(store.withWriterFence(fence=>fence.read()),{code:'WATCH_WRITER_FENCE_UNPROVEN'});
 });

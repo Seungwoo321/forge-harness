@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { cp, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,3 +56,23 @@ for(const missing of ['assets/icon.svg','skills/unit/SKILL.md','scripts/policy-s
   await assert.rejects(verifyPluginPayload(root),{code:'ENOENT'});
  });
 }
+
+
+test('release smoke refuses a coherent unintended version or an unpinned CLI invocation',async t=>{
+ const root=await isolatedPayload(t);
+ const actual=JSON.parse(await readFile(path.join(root,'package.json'),'utf8')).version;
+ const unwanted=actual==='1.0.0'?'0.1.91':'1.0.0';
+ const verifier=path.join(root,'scripts/verify-plugin-payload.mjs');
+ const args=[verifier,'--plugin-root',root];
+ const run=more=>spawnSync(process.execPath,[...args,...more],{encoding:'utf8',timeout:10000});
+ const missing=run([]);
+ assert.equal(missing.status,1);
+ assert.match(missing.stderr,/--expected-version/);
+ const mismatch=run(['--expected-version',unwanted]);
+ assert.equal(mismatch.status,1);
+ assert.equal(mismatch.stdout,'');
+ assert.match(mismatch.stderr,/does not match the expected package version/);
+ const exact=run(['--expected-version',actual]);
+ assert.equal(exact.status,0,exact.stderr);
+ assert.equal(JSON.parse(exact.stdout).version,actual);
+});

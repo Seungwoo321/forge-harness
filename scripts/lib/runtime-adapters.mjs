@@ -6,6 +6,7 @@ import { createAdapters } from './adapters.mjs';
 import { formatCliResult } from './report.mjs';
 import { inspectFreshJobStartupStatus } from './fresh-session-job.mjs';
 import { openSqliteWorkState } from './sqlite-work-state.mjs';
+import { inspectLegacyWriterCustody } from './legacy-writer-custody.mjs';
 import { inventoryLegacyWorkState } from './work-state-inventory.mjs';
 import { parseUnitArgs, runUnitCli } from './unit-driver.mjs';
 
@@ -14,6 +15,21 @@ const operations = { git: ['inspectUnit'], gates: ['describe'], tracker: ['read'
 export async function runPublicUnitCli(argv, { cwd = process.cwd(), contractsDir } = {}) {
   try {
     if(argv[0]==='work-state'){
+      const custodyUsage='Usage: work-state writer-custody --state-root <absolute-directory> (read-only rehearsal)';
+      if(argv[1]==='writer-custody'){
+        if(argv.length===3&&argv[2]==='--help')return formatCliResult({code:0,summary:custodyUsage});
+        if(argv.length!==4||argv[2]!=='--state-root'||!path.isAbsolute(argv[3]))return formatCliResult({code:2,summary:custodyUsage});
+        try{
+          const writerCustody=await inspectLegacyWriterCustody(argv[3]);
+          return formatCliResult({code:0,summary:'Observed writer evidence; custody remains unproven',details:{writerCustody}});
+        }catch(error){
+          const failure=error.code==='ENOENT'?'LEGACY_WRITER_CUSTODY_INPUT_MISSING':
+            ['LEGACY_WRITER_CUSTODY_CHANGED','WORK_STATE_INVENTORY_CHANGED'].includes(error.code)?'LEGACY_WRITER_CUSTODY_CHANGED':
+              ['LEGACY_WRITER_CUSTODY_INVALID','WORK_STATE_INVENTORY_INVALID'].includes(error.code)?'LEGACY_WRITER_CUSTODY_MALFORMED':
+                'LEGACY_WRITER_CUSTODY_UNAVAILABLE';
+          return formatCliResult({code:4,summary:'Writer custody rehearsal unavailable',details:{error:failure}});
+        }
+      }
       const startupUsage='Usage: work-state startup-status --state-db <absolute-file> --job-id <job-id> (read-only)';
       if(argv[1]==='startup-status'){
         if(argv.length===3 && argv[2]==='--help')return formatCliResult({code:0,summary:startupUsage});
@@ -31,7 +47,7 @@ export async function runPublicUnitCli(argv, { cwd = process.cwd(), contractsDir
         }finally{store?.close();}
       }
       const usage='Usage: work-state inventory --state-root <absolute-directory> (read-only; does not initialize or migrate SQLite)';
-      if(argv.length===2 && argv[1]==='--help')return formatCliResult({code:0,summary:usage,details:{startupStatus:startupUsage}});
+      if(argv.length===2 && argv[1]==='--help')return formatCliResult({code:0,summary:usage,details:{startupStatus:startupUsage,writerCustody:custodyUsage}});
       if(argv.length!==4 || argv[1]!=='inventory' || argv[2]!=='--state-root' || !path.isAbsolute(argv[3]))return formatCliResult({code:2,summary:usage});
       try {
         const inventory=await inventoryLegacyWorkState(argv[3]);

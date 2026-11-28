@@ -8,10 +8,18 @@ const { DatabaseSync } = await import('node:sqlite').catch(error => {
   if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error;
   return {};
 });
-const [major, minor] = process.versions.node.split('.').map(Number);
-const sqliteSupported = DatabaseSync && (major >= 24 || (major === 22 && minor >= 15));
+const sqliteSupported = DatabaseSync && supportsSqliteWorkStateNode(process.versions.node);
 const sqliteTest = (label, body) => test(label, { skip: !sqliteSupported }, body);
-import { openSqliteWorkState } from './lib/sqlite-work-state.mjs';
+import { openSqliteWorkState, sqliteNodeEngine, supportsSqliteWorkStateNode } from './lib/sqlite-work-state.mjs';
+
+test('work-state runtime requirements equal the supported stable Node engine bands', () => {
+  const manifest=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8'));
+  assert.equal(manifest.engines.node,sqliteNodeEngine);
+  for(const version of ['22.15.0','22.15.1','22.99.0','24.0.0','26.8.1'])
+    assert.equal(supportsSqliteWorkStateNode(version),true,version);
+  for(const version of ['21.20.0','22.14.99','23.0.0','23.99.0','24.0.0-rc.1','v24.0.0','24.0',''])
+    assert.equal(supportsSqliteWorkStateNode(version),false,version);
+});
 
 function fixture(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'work-state-sqlite-'));

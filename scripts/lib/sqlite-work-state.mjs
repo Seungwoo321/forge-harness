@@ -36,6 +36,15 @@ function transaction(db, body) {
   }
 }
 
+export const sqliteNodeEngine = '^22.15.0 || >=24.0.0';
+
+export function supportsSqliteWorkStateNode(version) {
+  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(version ?? '');
+  if (!match) return false;
+  const major = Number(match[1]), minor = Number(match[2]);
+  return major >= 24 || (major === 22 && minor >= 15);
+}
+
 export async function openSqliteWorkState(filename, { initialize = false, readOnly = false, busyMs = 750 } = {}) {
   if (typeof filename !== 'string' || !path.isAbsolute(filename)
     || typeof initialize !== 'boolean' || typeof readOnly !== 'boolean' || (initialize && readOnly) || !Number.isInteger(busyMs) || busyMs < 0 || busyMs > 5000) {
@@ -43,8 +52,7 @@ export async function openSqliteWorkState(filename, { initialize = false, readOn
   }
   // SQLite file-URI flags are not available in early Node 22 releases. A path
   // string alone always permits SQLite to create a missing database.
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (!(major >= 24 || (major === 22 && minor >= 15))) {
+  if (!supportsSqliteWorkStateNode(process.versions.node)) {
     throw fail('SQLITE_STATE_UNSUPPORTED', 'SQLite work state requires Node 22.15+ or Node 24+');
   }
   let DatabaseSync;

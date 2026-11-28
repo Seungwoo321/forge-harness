@@ -68,6 +68,38 @@ export function projectFreshJobStartup({store,maxPacketBytes=4096,jobId,operatio
   return packet(value.job,value.jobRevision,maxPacketBytes);
  }
 
+// A read-only operator projection; do not expose the plan, paths, launch arguments,
+ // observer proof bodies, or even a redacted packet preview by default.
+export function inspectFreshJobStartupStatus(store,jobId){
+ if(!store || typeof store.read!=='function' || typeof jobId!=='string' || !/^job:[a-f0-9]{64}$/.test(jobId))
+  fail('FRESH_JOB_INVALID','an exact recorded job ID is required');
+ const record=store.read('receipt','fresh-job:'+jobId);
+ if(record===null)return {jobId,phase:'no-current-job',receipt:null};
+ const value=record?.value;
+ const malformed=()=>fail('FRESH_JOB_STATUS_INVALID','recorded startup state is inconsistent');
+ if(value?.schema!==schema || value.job?.jobId!==jobId || !identity(value.operation)
+    || !Number.isSafeInteger(record.revision) || record.revision<1)malformed();
+ validatePlan(value.job);
+ if(value.phase==='launch-intent'){
+  if(value.jobRevision!==undefined && value.jobRevision!==record.revision)malformed();
+  return {jobId,phase:value.jobRevision===undefined?'dispatch-ambiguous':'reserved-before-dispatch',receipt:null};
+ }
+ if(value.phase==='reselection-required')return {jobId,phase:value.phase,receipt:null};
+ if(value.phase==='dispatch-intent'){
+  if(typeof value.dispatchDigest!=='string'||!/^sha256:[a-f0-9]{64}$/.test(value.dispatchDigest))malformed();
+  return {jobId,phase:'dispatch-ambiguous',receipt:null};
+ }
+ if(!['worker-bound','acknowledged'].includes(value.phase) || !Number.isSafeInteger(value.jobRevision) ||
+    value.jobRevision<1 || value.jobRevision>=record.revision)malformed();
+ const worker=assertWorker({...value.binding,source:'startup'},value.job);
+ if(value.phase==='worker-bound')return {jobId,phase:'worker-bound',receipt:null};
+ const rendered=packet(value.job,value.jobRevision,16384);
+ const receipt={runtime:worker.runtime,formerSession:value.job.formerSession,sessionId:worker.sessionId,
+  unitId:value.job.unitId,jobRevision:value.jobRevision,digest:rendered.digest,bytes:rendered.bytes,acknowledged:true};
+ if(!Object.keys(receipt).every(key=>value.receipt?.[key]===receipt[key]))malformed();
+ return {jobId,phase:'digest-acknowledged',receipt};
+}
+
 export function createFreshJobLifecycle({store,maxPacketBytes=4096}) {
  if(!store || typeof store.read!=='function' || typeof store.commit!=='function' ||
    !Number.isSafeInteger(maxPacketBytes) || maxPacketBytes<256 || maxPacketBytes>16384)

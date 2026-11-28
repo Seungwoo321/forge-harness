@@ -4,6 +4,8 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { mkdir } from 'node:fs/promises';
 import { createAdapters } from './adapters.mjs';
 import { formatCliResult } from './report.mjs';
+import { inspectFreshJobStartupStatus } from './fresh-session-job.mjs';
+import { openSqliteWorkState } from './sqlite-work-state.mjs';
 import { inventoryLegacyWorkState } from './work-state-inventory.mjs';
 import { parseUnitArgs, runUnitCli } from './unit-driver.mjs';
 
@@ -12,8 +14,24 @@ const operations = { git: ['inspectUnit'], gates: ['describe'], tracker: ['read'
 export async function runPublicUnitCli(argv, { cwd = process.cwd(), contractsDir } = {}) {
   try {
     if(argv[0]==='work-state'){
+      const startupUsage='Usage: work-state startup-status --state-db <absolute-file> --job-id <job-id> (read-only)';
+      if(argv[1]==='startup-status'){
+        if(argv.length===3 && argv[2]==='--help')return formatCliResult({code:0,summary:startupUsage});
+        if(argv.length!==6 || argv[2]!=='--state-db' || !path.isAbsolute(argv[3]) || argv[4]!=='--job-id'
+           || !/^job:[a-f0-9]{64}$/.test(argv[5]))return formatCliResult({code:2,summary:startupUsage});
+        let store;
+        try{
+          store=await openSqliteWorkState(argv[3],{readOnly:true});
+          const startup=inspectFreshJobStartupStatus(store,argv[5]);
+          return formatCliResult({code:0,summary:'Observed recorded startup status without writes',details:{startup}});
+        }catch(error){
+          const failure=error.code==='ENOENT'?'WORK_STATE_STARTUP_DB_MISSING':
+            error.code==='SQLITE_STATE_UNSUPPORTED'?'SQLITE_STATE_UNSUPPORTED':'WORK_STATE_STARTUP_STATUS_UNAVAILABLE';
+          return formatCliResult({code:4,summary:'Startup status could not be verified',details:{error:failure}});
+        }finally{store?.close();}
+      }
       const usage='Usage: work-state inventory --state-root <absolute-directory> (read-only; does not initialize or migrate SQLite)';
-      if(argv.length===2 && argv[1]==='--help')return formatCliResult({code:0,summary:usage});
+      if(argv.length===2 && argv[1]==='--help')return formatCliResult({code:0,summary:usage,details:{startupStatus:startupUsage}});
       if(argv.length!==4 || argv[1]!=='inventory' || argv[2]!=='--state-root' || !path.isAbsolute(argv[3]))return formatCliResult({code:2,summary:usage});
       try {
         const inventory=await inventoryLegacyWorkState(argv[3]);

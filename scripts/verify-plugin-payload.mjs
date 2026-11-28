@@ -77,8 +77,11 @@ async function inspectRoot(root){
  return {version:manifest.version,engine:manifest.engines?.node,scripts};
 }
 
-export async function verifyPluginPayload(root){
+export async function verifyPluginPayload(root,{expectedVersion}={}){
+ if(expectedVersion!==undefined&&(typeof expectedVersion!=='string'||!/^\d+\.\d+\.\d+$/.test(expectedVersion)))
+  fail('an expected package version is required in major.minor.patch form');
  const {version,engine,scripts}=await inspectRoot(root);
+ if(expectedVersion!==undefined&&version!==expectedVersion)fail('payload does not match the expected package version');
  const {openSqliteWorkState,sqliteNodeEngine,supportsSqliteWorkStateNode}=await import(pathToFileURL(scripts['lib/sqlite-work-state']));
  if(engine!==sqliteNodeEngine||!supportsSqliteWorkStateNode(process.versions.node))fail('payload engine disagrees with its SQLite runtime');
  const {createFreshJobLifecycle,freshJobId}=await import(pathToFileURL(scripts['lib/fresh-session-job']));
@@ -137,8 +140,9 @@ export async function verifyPluginPayload(root){
 
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
-  if(process.argv.length!==4||process.argv[2]!=='--plugin-root')fail('Usage: verify-plugin-payload --plugin-root <absolute-directory>');
-  console.log(JSON.stringify(await verifyPluginPayload(process.argv[3])));
+  if(process.argv.length!==6||process.argv[2]!=='--plugin-root'||process.argv[4]!=='--expected-version')
+   fail('Usage: verify-plugin-payload --plugin-root <absolute-directory> --expected-version <major.minor.patch>');
+  console.log(JSON.stringify(await verifyPluginPayload(process.argv[3],{expectedVersion:process.argv[5]})));
  }catch(error){
   console.error(error.code==='PLUGIN_PAYLOAD_INVALID'?error.message:'Offline payload verification failed');
   process.exitCode=1;

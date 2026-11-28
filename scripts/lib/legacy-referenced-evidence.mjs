@@ -3,6 +3,7 @@ import {constants} from 'node:fs';
 import {link,lstat,open,realpath,unlink} from 'node:fs/promises';
 import path from 'node:path';
 import {readVerifiedLegacyCoreBackup} from './legacy-backup.mjs';
+import {effectArgsDigest} from './approvals.mjs';
 import {inventoryLegacyWorkState} from './work-state-inventory.mjs';
 
 const schema='harness.legacy-referenced-evidence/1';
@@ -12,7 +13,29 @@ const maxFile=8*1024*1024,maxFiles=1024,maxBytes=24*1024*1024,maxArchive=34*1024
 const fail=(message,code='LEGACY_EVIDENCE_INVALID')=>{throw Object.assign(new Error(message),{code});};
 const version=stat=>[stat.dev,stat.ino,stat.size,stat.mtimeNs].join(':');
 const sort=(a,b)=>a<b?-1:a>b?1:0;
+const stagePath=/^units\/([A-Za-z0-9][A-Za-z0-9._-]*)\/stages\/implement\.([1-9][0-9]*)\.input\.json$/;
+const gitHash=/^[a-f0-9]{40}$|^[a-f0-9]{64}$/;
 const evidencePath=/^units\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:failures\/[A-Za-z0-9][A-Za-z0-9._-]*\.json|gate-reports\/[a-f0-9]{64}\.log)$/;
+
+const positive=value=>Number.isSafeInteger(value)&&value>0;
+const validPath=file=>evidencePath.test(file)||stagePath.test(file);
+
+function verifyActiveStage(file,bytes,binding){
+ const match=stagePath.exec(file);
+ if(!match || !binding || typeof binding!=='object' || Array.isArray(binding) ||
+    Object.keys(binding).sort().join(',')!=='checkpointHead,inputDigest,inputRevision' ||
+    !gitHash.test(binding.checkpointHead??'') || !sha.test(binding.inputDigest??'') || !positive(binding.inputRevision))
+  fail('invalid active implementation stage binding');
+ let stage;
+ try{stage=JSON.parse(bytes);}catch{fail('active implementation StageInput is not valid JSON');}
+ if(!stage || typeof stage!=='object' || Array.isArray(stage))fail('invalid active implementation StageInput');
+ const {inputDigest,...envelope}=stage;
+ const attempt=Number(match[2]);
+ if(!positive(attempt)||inputDigest!==binding.inputDigest||effectArgsDigest(envelope)!==inputDigest ||
+    stage.unit!==match[1]||stage.targetUnit!==match[1]||stage.stage!=='implement'||stage.attempt!==attempt||
+    stage.inputRevision!==binding.inputRevision||stage.head!==binding.checkpointHead)
+  fail('active implementation StageInput does not match its recorded attempt');
+}
 
 async function readRegular(file,limit,privateFile=false){
  if(await realpath(file)!==file)fail('referenced evidence must use canonical regular paths');
@@ -46,9 +69,9 @@ function plan(core,root,inventory){
      (kind==='gate-reports' && path.basename(rel)!==digest.slice(7)+'.log') ||
      (path.isAbsolute(file) && path.join(root,rel)!==file))fail('typed evidence reference escaped its exact unit namespace');
   const prior=refs.get(rel);
-  if(prior!==undefined && prior!==digest)fail('conflicting digests for the same evidence reference');
+  if(prior!==undefined && prior.digest!==digest)fail('conflicting digests for the same evidence reference');
   if(prior===undefined&&refs.size>=maxFiles)fail('too many referenced evidence artifacts');
-  refs.set(rel,digest);
+  refs.set(rel,{digest});
  }
  function failure(unit,ref){
   if(ref!=null)add(unit,'failures',ref.path,ref.digest);
@@ -80,7 +103,21 @@ function plan(core,root,inventory){
    latest.set(row.gate,row);
   }
   for(const row of latest.values())gate(unit,row);
-  if(record.stages?.some(stage=>stage.attempts?.some(item=>item.endedAt==null)))unsupported.add('active-stage-input');
+  let implementationActive=false;
+  for(const stage of record.stages??[]){
+   const open=stage.attempts?.filter(item=>item.endedAt==null)??[];
+   if(!open.length)continue;
+   if(stage.name!=='implement'){unsupported.add('active-stage-input');continue;}
+   const [attempt]=open;
+   if(implementationActive || open.length!==1 || !positive(attempt.n) || !positive(attempt.inputRevision) ||
+      attempt.inputRevision>=record.revision || attempt.inputPath!==`stages/implement.${attempt.n}.input.json` ||
+      !sha.test(attempt.inputDigest??'') || !gitHash.test(attempt.checkpointHead??''))
+    fail('ambiguous or invalid active implementation stage reference');
+   const rel='units/'+unit+'/'+attempt.inputPath;
+   if(refs.size>=maxFiles || refs.has(rel))fail('too many or conflicting referenced evidence artifacts');
+   refs.set(rel,{stageBinding:{checkpointHead:attempt.checkpointHead,inputDigest:attempt.inputDigest,inputRevision:attempt.inputRevision}});
+   implementationActive=true;
+  }
   if(record.sessionFinalization!=null||record.stopReport!=null)unsupported.add('continuity-packet');
   if(record.retryContinuations?.length||record.retryResumptions?.length)unsupported.add('retry-reconciliation');
  }
@@ -95,12 +132,14 @@ function verifyPacked(bytes,expected){
     !Array.isArray(doc.unsupported) || doc.unsupported.some(item=>typeof item!=='string'))fail('evidence archive binding differs');
  let previous='',total=0;
  for(const row of doc.files){
-  if(typeof row?.path!=='string'||!evidencePath.test(row.path)||sort(previous,row.path)>=0||
+  if(typeof row?.path!=='string'||!validPath(row.path)||sort(previous,row.path)>=0||
      typeof row.digest!=='string'||!sha.test(row.digest)||typeof row.contents!=='string')
    fail('invalid referenced evidence archive entry');
   const content=Buffer.from(row.contents,'base64');
   if(content.toString('base64')!==row.contents || hash(content)!==row.digest || content.length>maxFile)
    fail('evidence entry integrity check failed');
+  if(stagePath.test(row.path))verifyActiveStage(row.path,content,row.stageBinding);
+  else if(row.stageBinding!==undefined)fail('unexpected stage binding for non-stage evidence');
   total+=content.length;
   if(total>maxBytes)fail('evidence archive exceeds bounded size');
   previous=row.path;
@@ -135,15 +174,19 @@ export async function createLegacyReferencedEvidence({sourceRoot,corePath,coreDi
   const snapshot=await assertExactCore();
   const {refs,unsupported}=plan(core,root,snapshot);
   let total=0;
-  const files=[];
+  const files=[],capturedHashes=new Map();
   const collect=async verifyOnly=>{
-   for(const [relative,digest] of refs){
+   for(const [relative,reference] of refs){
     const bytes=await readRegular(path.join(root,relative),maxFile);
-    if(hash(bytes)!==digest)fail('referenced evidence digest changed');
+    const digest=hash(bytes);
+    if(reference.stageBinding)verifyActiveStage(relative,bytes,reference.stageBinding);
+    else if(digest!==reference.digest)fail('referenced evidence digest changed');
+    if(verifyOnly && capturedHashes.get(relative)!==digest)fail('referenced evidence bytes changed during capture');
     if(!verifyOnly){
      total+=bytes.length;
      if(total>maxBytes)fail('referenced evidence exceeds bounded size');
-     files.push({path:relative,digest,contents:bytes.toString('base64')});
+     capturedHashes.set(relative,digest);
+     files.push({path:relative,digest,contents:bytes.toString('base64'),...(reference.stageBinding?{stageBinding:reference.stageBinding}:{})});
     }
    }
   };

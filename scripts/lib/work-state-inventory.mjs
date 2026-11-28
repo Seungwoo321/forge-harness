@@ -139,7 +139,7 @@ function currentReceipt(value,known,name,allowedEffects) {
  return {seq:value.seq,key:value.key};
 }
 
-async function inspectWatches(root,units,goals,goalRecords,knownEffects,observed,locks) {
+async function inspectWatches(root,units,goals,goalRecords,knownEffects,observed,locks,capture) {
  const dir=path.join(root,'watches');
  const entries=await directoryEntries(dir);
  for(const lock of entries.filter(item=>['.store.lock','.runner.lock'].includes(item.name))){
@@ -149,6 +149,7 @@ async function inspectWatches(root,units,goals,goalRecords,knownEffects,observed
  const bytes=await directFile(path.join(dir,'store.json'),8*1024*1024);
  if(!bytes)return {pending:[],live:[],runnerPresent:false};
  observed.push(['watches',digest(bytes)]);
+ capture?.('watches/store.json',bytes);
  const store=parseRecord(bytes,'watch store');
  if(store.schema!=='harness.watches/1' || !Array.isArray(store.watches))throw invalid('invalid watch store schema');
  const seen=new Set(),pending=[],live=[];
@@ -190,13 +191,13 @@ async function inspectWatches(root,units,goals,goalRecords,knownEffects,observed
  return {pending:pending.sort(byWatch),live:live.sort(byWatch),runnerPresent:store.runner!=null};
 }
 
-async function scan(root) {
+async function scan(root,capture) {
  const units=new Map(),goals=new Map(),goalRecords=new Map(),knownEffects=new Map(),pendingEffects=[],pendingFinalizations=[],locks=[],observed=[],priorReceiptDomains=[];
  let closedGoals=0,terminalEffects=0;
  const causeLock=await optionalStat(path.join(root,'causes.json.lock'));
  if(causeLock){if(!causeLock.isFile())throw invalid('invalid cause registry lock marker');locks.push({record:'causes.json',lock:'causes.json.lock'});}
  const causes=await directFile(path.join(root,'causes.json'),8*1024*1024);
- if(causes){parseRecord(causes,'cause registry');observed.push(['causes.json',digest(causes)]);}
+ if(causes){parseRecord(causes,'cause registry');observed.push(['causes.json',digest(causes)]);capture?.('causes.json',causes);}
  for(const type of ['goals','units']){
   const dir=path.join(root,type), children=await directoryEntries(dir);
   for(const item of children){
@@ -212,7 +213,10 @@ async function scan(root) {
    const data=await directFile(path.join(entryRoot,filename),8*1024*1024);
    const ledger=type==='units'?await directFile(path.join(entryRoot,'ledger.ndjson'),32*1024*1024):null;
    observed.push([rel,data?digest(data):null,ledger?digest(ledger):null]);
+   if(data)capture?.(rel+'/'+filename,data);
+   if(ledger)capture?.(rel+'/ledger.ndjson',ledger);
    if(!data){
+    capture?.(rel,null);
     if(ledger)throw invalid('effect ledger has no unit record');
     continue;
    }
@@ -256,7 +260,7 @@ async function scan(root) {
   if(!unit){planned.push({goal:goal.id,unit:name});continue;}
   if(unit.goalId!==null && unit.goalId!==goal.id)throw invalid('goal remaining unit is bound to a different goal');
  }
- const {pending:pendingWatches,live:liveWatches,runnerPresent:watchRunnerPresent}=await inspectWatches(root,units,goals,goalRecords,knownEffects,observed,locks);
+ const {pending:pendingWatches,live:liveWatches,runnerPresent:watchRunnerPresent}=await inspectWatches(root,units,goals,goalRecords,knownEffects,observed,locks,capture);
  const pendingUnits=new Set([...pendingEffects,...pendingWatches].map(row=>row.unit));
  const currentUnits=[...units.values()].filter(row=>row.status!=='Closed' || pendingUnits.has(row.id));
  const validated=new Set(),dependencies=new Map();
@@ -276,11 +280,14 @@ async function scan(root) {
   omitted:{closedUnits:units.size-currentUnits.length,completedGoals:closedGoals,terminalEffects}};
 }
 
-export async function inventoryLegacyWorkState(stateRoot) {
+// Capture is for trusted migration internals only; the public inventory does not expose file bodies.
+export async function observeLegacyWorkState(stateRoot,capture) {
  if(typeof stateRoot!=='string' || !path.isAbsolute(stateRoot))throw invalid('an absolute state-root path is required');
  const canonical=await realpath(stateRoot);
  if(!(await lstat(canonical)).isDirectory())throw invalid('state root must be a directory');
- const first=await scan(canonical),second=await scan(canonical);
+ const first=await scan(canonical),second=await scan(canonical,capture);
  if(first.sourceSeal!==second.sourceSeal || await realpath(stateRoot)!==canonical)throw invalid('state changed during observation','WORK_STATE_INVENTORY_CHANGED');
  return {mode:'read-only',authority:'legacy-files-unchanged',...second};
 }
+
+export const inventoryLegacyWorkState = stateRoot => observeLegacyWorkState(stateRoot);

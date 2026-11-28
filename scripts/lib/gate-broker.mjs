@@ -4,6 +4,7 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 export const gateBrokerEnvironment = 'FORGE_GATE_BROKER';
+export const repositoryPtyFixture = 'repository-cmux-pty-v1';
 // Environment data reaches the requested command only after native isolation applies.
 export const brokerCommandBootstrap = `
 const {spawn}=require('node:child_process');
@@ -33,9 +34,9 @@ const location = async value => {
 };
 
 // The host owns this endpoint; requests supply no profile or host filesystem action.
-export async function createGateBroker({root, outputs, runtimePaths, boundaries=[], execute, cleanup}) {
+export async function createGateBroker({root, outputs, runtimePaths, boundaries=[], execute, cleanup, runRepositoryPtyFixture}) {
   const token=randomUUID(), sockets=new Set(), pending=new Set();
-  let closing=false;
+  let closing=false, fixtureObserved=false;
   const scopes=new Map([[token,{root,outputs,runtimePaths,boundaries,pending:new Set(),closing:false}]]);
   const endpointFor=token=>JSON.stringify({port:server.address().port,token});
   const server=createServer({allowHalfOpen:true}, socket=>{
@@ -54,6 +55,15 @@ export async function createGateBroker({root, outputs, runtimePaths, boundaries=
           const request=JSON.parse(Buffer.concat(chunks).toString('utf8'));chunks=[];
           owner=scopes.get(request.token);
           if(!owner || owner.closing) throw invalid('unauthorized gate broker request');
+          if(request.fixture !== undefined){
+            if(request.token!==token || request.fixture!==repositoryPtyFixture
+              || Object.keys(request).sort().join(',')!=='fixture,token'
+              || typeof runRepositoryPtyFixture!=='function' || fixtureObserved) throw invalid('unavailable fixed terminal fixture');
+            fixtureObserved=true;
+            const result=await runRepositoryPtyFixture();
+            socket.end(JSON.stringify({result}));
+            return;
+          }
           if(request.cleanup !== undefined){
             const input=request.cleanup;
             if(typeof cleanup!=='function' || !input || typeof input!=='object' || Array.isArray(input)
@@ -117,6 +127,7 @@ export async function createGateBroker({root, outputs, runtimePaths, boundaries=
 }
 
 export const requestBrokerGate = (endpoint,execution) => requestBroker(endpoint,{execution});
+export const requestRepositoryPtyFixture = endpoint => requestBroker(endpoint,{fixture:repositoryPtyFixture});
 export const requestBrokerCleanup = (endpoint,cleanup) => requestBroker(endpoint,{cleanup});
 
 async function requestBroker(endpoint, payload) {

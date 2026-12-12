@@ -1,10 +1,10 @@
 ---
 name: goal-add-work
-description: Append approved work without replacing the active goal or history.
+description: Append approved work to an active goal without losing its existing sequence.
 ---
 
-# goal-add-work
+# Add goal work
 
-Resolve the installed package root two directories above this skill. In the user's project cwd, run the package's `scripts/goal.mjs add-work <goal-id> --state-root <state-root> --adapters <module> --request <file>` through Node. Preserve the exact state root and adapter module across calls. Read `goal show <goal-id>` through the same executable to inspect durable state.
+Call the installed `scripts/unit.mjs goal add-work <id> --request <file>` from the project cwd. The JSON request contains the current `expectedRevision`, an ordered nonempty `units` array, and `evidence` referencing the approved scope or decision. Add only work within the authorized goal. A new unit identifier must not duplicate outstanding or completed work. Do not alter the goal record directly or declare it complete while approved work remains.
 
-The request contains expectedRevision, additional work entries, and approval {userInputRef,reason}. New unit IDs are distinct; dependencies and criterion mappings refer to the approved goal. Preserve failures, existing work, and uncertain launch intent. Do not shrink the goal or edit stored records.
+When added work changes what completes the goal, amend the goal with the user's approval: `scripts/unit.mjs goal amend <id> --request <file> --user-input <ref>` with `{"expectedRevision", "reason", "objective", "criteria": [...]}`. Write each criterion as the exact acceptance text of the unit that will prove it; goal completion maps every criterion verbatim to a covered acceptance of an accepted goal unit.

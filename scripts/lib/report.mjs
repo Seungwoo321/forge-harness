@@ -1,6 +1,5 @@
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { readyToClose } from './profile-completion.mjs';
 
 const packetFields = [
   '목표:', '수용 기준:', '작업관리:', '결정:', '변경:', '검증:', '남은 일·위험:', '다음 단위 첫 행동:',
@@ -23,42 +22,45 @@ function lines(value) {
 function outcomeLine(outcome) {
   if (!outcome || typeof outcome !== 'object') throw new TypeError('result outcome is required');
   if (outcome.kind === 'next') {
-    return `단위 종료 — 인계 완료: ${lineValue(outcome.path, 'handoff path')} · 다음: ${lineValue(outcome.unit, 'successor unit')}`;
+    return `단위 종료 — 인계: ${lineValue(outcome.path, 'handoff path')} · 다음: ${lineValue(outcome.unit, 'successor unit')}`;
   }
-  if (outcome.kind === 'complete') return `전체 목표 완료 — ${lineValue(outcome.goal ?? 'approved objective', 'goal')}`;
+  if (outcome.kind === 'complete') return '단위 종료 — 완료';
+  if (outcome.kind === 'continue') return `다음 작업 단위: ${lineValue(outcome.unit, 'next unit')}`;
   if (outcome.kind === 'stopped') {
     if (!stopClasses.has(outcome.classification)) throw new TypeError('unsupported stop classification');
-    return `목표 중단 — ${lineValue(outcome.classification, 'classification')} · 재개: ${lineValue(outcome.resumeCondition, 'resume condition')}`;
+    return `단위 종료 — 중단: ${lineValue(outcome.classification, 'classification')} · 재개: ${lineValue(outcome.resumeCondition, 'resume condition')}`;
   }
   throw new TypeError('blocked units cannot emit a terminal result');
 }
 
 export function formatUnitResult({ title, objective, acceptance, tracking, decision, changed, verification, remainingRisk, nextFirstAction, outcome }) {
   const output = [
-    `# ${lineValue(title, 'title')}`,
-    `목표: ${lineValue(objective, 'objective')}`,
-    `수용 기준: ${lineValue(acceptance, 'acceptance')}`,
-    `작업관리: ${lineValue(tracking, 'tracking')}`,
-    `결정: ${lineValue(decision, 'decision')}`,
+    `# ${lineValue(title, 'resultFields.title')}`,
+    `목표: ${lineValue(objective, 'resultFields.objective')}`,
+    `수용 기준: ${lineValue(acceptance, 'resultFields.acceptance')}`,
+    `작업관리: ${lineValue(tracking, 'resultFields.tracking')}`,
+    `결정: ${lineValue(decision, 'resultFields.decision')}`,
     `변경: ${lines(changed).join(', ')}`,
-    `검증: ${lineValue(verification, 'verification')}`,
-    `남은 일·위험: ${lineValue(remainingRisk, 'remaining risk')}`,
-    `다음 단위 첫 행동: ${lineValue(nextFirstAction, 'next first action')}`,
+    `검증: ${lineValue(verification, 'resultFields.verification')}`,
+    `남은 일·위험: ${lineValue(remainingRisk, 'resultFields.remainingRisk')}`,
+    `다음 단위 첫 행동: ${lineValue(nextFirstAction, 'resultFields.nextFirstAction')}`,
     outcomeLine(outcome),
   ].join('\n');
-  validateUnitResult(output);
+  validateUnitResult(output, { allowContinuing: outcome?.kind === 'continue' });
   return output;
 }
 
-export function validateUnitResult(content) {
+export function validateUnitResult(content, { allowContinuing = false } = {}) {
   if (typeof content !== 'string' || content.length === 0) throw new TypeError('result file must be non-empty text');
   const normalized = content.replace(/\r\n/g, '\n');
   const rows = (normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized).split('\n');
   if (rows.length > 30) throw new RangeError('result file must contain at most 30 lines');
   const final = rows.at(-1);
-  const valid = /^전체 목표 완료 — .+$/.test(final)
-    || /^단위 종료 — 인계 완료: .+ · 다음: .+$/.test(final)
-    || /^목표 중단 — .+ · 재개: .+$/.test(final);
+  const valid = final === '단위 종료 — 완료'
+    || /^단위 종료 — 인계: .+ · 다음: .+$/.test(final)
+    || /^단위 종료 — 중단: .+ · 재개: .+$/.test(final)
+    || allowContinuing && /^다음 작업 단위: [A-Za-z0-9][A-Za-z0-9._-]*$/.test(final)
+      && packetFields.every(field => rows.some(row => row.startsWith(field) && row.slice(field.length).trim()));
   if (!valid) throw new TypeError('result file must end with a canonical unit outcome');
   return { lines: rows.length, outcome: final };
 }
@@ -78,30 +80,31 @@ export function validateHandoffPacket(content) {
 }
 
 export function prepareSuccessor({ record, handoff, successor, parentSessionId }) {
-  if (!readyToClose(record)) throw new Error('successor handoff requires verified unit profile completion');
+  if (!record || record.state !== 'Delivered') throw new Error('successor handoff requires a Delivered unit');
   if ((record.openDecisions ?? []).length > 0) throw new Error('unresolved decisions prevent successor handoff');
   const packet = validateHandoffPacket(handoff);
-  // A terminal result is published only after the successor receipt exists.
+  const result = validateUnitResult(record.result);
   if (!successor || successor.approved !== true || typeof successor.unit !== 'string' || !successor.unit) {
     throw new Error('successor must be explicitly approved');
   }
   if (successor.sessionId && successor.sessionId === parentSessionId) {
     throw new Error('successor must run in a new session');
   }
+  if (record.tracker && record.tracker.projected !== true) throw new Error('tracker projection must succeed before handoff');
   return {
     unit: successor.unit,
     handoff: { path: lineValue(successor.handoffPath, 'handoff path'), digest: lineValue(successor.handoffDigest, 'handoff digest') },
-    result: 'handoff pending',
+    result: result.outcome,
     packetLines: packet.lines,
     session: 'new',
   };
 }
 
-export async function writeUnitResult(stateRoot, slug, content) {
+export async function writeUnitResult(stateRoot, slug, content, { allowContinuing = false } = {}) {
   if (typeof slug !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug) || slug === '.' || slug === '..') {
     throw new TypeError('slug must be a path-safe identifier');
   }
-  validateUnitResult(content);
+  validateUnitResult(content, { allowContinuing });
   const directory = path.join(path.resolve(stateRoot), 'handoff');
   const target = path.join(directory, `${slug}-result.md`);
   await mkdir(directory, { recursive: true });

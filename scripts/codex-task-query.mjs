@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 import { withJsonRpcProcess } from './lib/adapters.mjs';
+import { readCodexNativeGoal } from './lib/codex-native-goal.mjs';
+import { observeUnmaterializedThread } from './lib/codex-preturn.mjs';
 
 let source = '';
 for await (const chunk of process.stdin) source += chunk;
 try {
-  const { executable, threadId, threadIds, cwd, operation, prompt, clientId } = JSON.parse(source);
+  const { executable, threadId, threadIds, cwd, operation, prompt, clientId, sqliteRoot, account, requireIdle } = JSON.parse(source);
   const goalOperation = ['goal', 'goal-observe'].includes(operation);
-  const result = await withJsonRpcProcess(executable, ['app-server', '--stdio'], async rpc => {
+  const nativeGoal = goalOperation ? readCodexNativeGoal(threadId, sqliteRoot ?? account) : undefined;
+  const result = operation === 'goal' && !nativeGoal && typeof cwd==='string' ? {thread:{id:threadId,cwd},turns:[],queued:[],goal:null} : await withJsonRpcProcess(executable, ['app-server', '--stdio'], async (rpc, initialization) => {
+    if (operation === 'hooks') return rpc('hooks/list', {cwds:[cwd]});
     if (operation === 'identify') {
       const candidates = [];
       for (const id of threadIds) {
@@ -17,8 +21,13 @@ try {
       if (candidates.length !== 1) throw new Error('worker primary thread is missing or ambiguous');
       return { threadId: candidates[0] };
     }
-    const { thread } = await rpc('thread/read', { threadId, includeTurns: false });
-    const nativeGoal = goalOperation ? (await rpc('thread/goal/get', { threadId })).goal : undefined;
+    let thread;
+    try { ({thread} = await rpc('thread/read', {threadId, includeTurns:false})); }
+    catch (readError) {
+      if (operation !== 'goal-observe' || nativeGoal) throw readError;
+      return observeUnmaterializedThread({rpc,initialization,threadId,account,sqliteRoot,cwd,readError});
+    }
+    if (thread.id !== threadId || thread.cwd !== cwd) throw new Error('worker thread changed during observation');
     if (operation === 'goal') {
       return { thread: { id: thread.id, cwd: thread.cwd }, goal: nativeGoal };
     }
@@ -31,16 +40,18 @@ try {
     } while (cursor);
     const queued = [];
     cursor = null;
-    if (!goalOperation || !nativeGoal) do {
+    do {
       const page = await rpc('thread/queue/list', { threadId, limit: 100, cursor });
       queued.push(...page.data);
       cursor = page.nextCursor;
     } while (cursor);
     const goal = operation === 'goal-observe' ? nativeGoal : undefined;
-    const hooks = operation === 'goal-observe' && nativeGoal ? await rpc('hooks/list', {cwds:[cwd]}) : undefined;
+    const hooks = operation === 'goal-observe' ? await rpc('hooks/list', {cwds:[cwd]}) : undefined;
     if (operation === 'queue') {
-      const accepted = turns.some(turn => turn.items.some(item => item.type === 'userMessage' && item.clientId === clientId));
-      if (!accepted && !queued.some(item => item.clientUserMessageId === clientId)) {
+      const samePrompt = parts => Array.isArray(parts) && parts.length > 0 && parts.every(part => part.type === 'text' && typeof part.text === 'string') && parts.map(part => part.text).join('') === prompt;
+      const accepted = turns.some(turn => turn.items.some(item => item.type === 'userMessage' && (item.clientId === clientId || samePrompt(item.content))));
+      if (!accepted && !queued.some(item => item.clientUserMessageId === clientId || samePrompt(item.input))) {
+        if (requireIdle === true && (queued.length || turns.some(turn=>turn.status === 'inProgress'))) throw new Error('native receiver became busy before queue submission');
         await rpc('thread/queue/add', { threadId, clientUserMessageId: clientId, input: [{ type: 'text', text: prompt, text_elements: [] }] });
       }
     } else if (!['read', 'goal-observe'].includes(operation)) throw new Error('unsupported worker operation');

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -37,7 +37,12 @@ async function documents(directory) {
 }
 
 export async function checkDesign(root = process.cwd()) {
-  root = path.resolve(root);
+  root = await realpath(root);
+  const withinRoot = file => {
+    const relative = path.relative(root, file);
+    return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+  };
+  if (!withinRoot(await realpath(path.join(root, 'docs')))) throw new Error('docs must be inside the project');
   const files = await documents(path.join(root, 'docs'));
   const sources = new Map(await Promise.all(files.map(async file => [file, await readFile(file, 'utf8')])));
   const findings = [];
@@ -51,6 +56,7 @@ export async function checkDesign(root = process.cwd()) {
     if (identifiers.has(id)) findings.push({ file: 'docs/spec.md', line: index + 1, rule: 'duplicate-conformance-id', id, firstLine: identifiers.get(id) });
     else identifiers.set(id, index + 1);
   }
+  if (spec !== undefined && !identifiers.size) findings.push({ file: 'docs/spec.md', rule: 'empty-conformance-table' });
   for (const [file, source] of sources) {
     const text = prose(source);
     // ADRs retain historical identifiers; only current normative documents require current references.
@@ -70,7 +76,13 @@ export async function checkDesign(root = process.cwd()) {
       try {
         destination = target ? path.resolve(path.dirname(file), decodeURIComponent(target)) : file;
         anchor = decodeURIComponent(fragment);
-        await stat(destination);
+        if (!withinRoot(destination) || !withinRoot(await realpath(destination))) {
+          findings.push({ file: path.relative(root, file), rule: 'outside-project', target: reference });
+          continue;
+        }
+        if (anchor && destination.endsWith('.md') && !(await stat(destination)).isFile()) {
+          throw new Error('anchor requires a document');
+        }
       } catch {
         findings.push({ file: path.relative(root, file), rule: 'missing-link-target', target: reference });
         continue;

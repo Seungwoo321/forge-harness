@@ -1,12 +1,10 @@
 ---
 name: goal-resume
-description: Resume a stopped goal from its recorded work and effects.
+description: Resume a blocked goal after its recorded condition is resolved.
 ---
 
-# goal-resume
+# Resume a goal
 
-Resolve the installed package root two directories above this skill. In the user's project cwd, run the package's `scripts/goal.mjs resume <goal-id> --state-root <state-root> --adapters <module> --request <file>` through Node. Preserve the exact state root and adapter module across calls. Read `goal show <goal-id>` through the same executable to inspect durable state.
+Call the installed `scripts/unit.mjs goal resume <id> --request <file>` from the project cwd. The request contains the current `expectedRevision`, stopped `unit`, and `resolutionEvidence`. The stopped owner must already have a verified close receipt. Resume the original unit using `unit resume`, inspect its pending effect ledger, then start the same unit through `session-start` using the next attempt. Do not create a duplicate session.
 
-The request contains reason (resolution evidence) and approval {userInputRef,reason}. Use the same goal ID. Resume preserves failed attempts, uncertain effects and unfinished work; it does not create a replacement goal.
-
-If the recorded blocker is uncertain native thread creation, use `scripts/goal.mjs recover <goal-id> --state-root <state-root> --adapters <module> --request <file>` first. The recovery request contains intentId, threadId, expectedRevision, and approval {userInputRef,reason}. The provider verifies authorization for that exact intent and existing thread, and the runtime proves the thread has no native goal or previous turns before adoption. Recovery preserves the stopped goal; resume it explicitly through the command above. Never create a replacement thread to bypass uncertainty.
+A recipient-free stop with the same live Accepted owner uses an explicit [retained external-resolution request](../../docs/retained-owner-resume.md) when the actual external blocker is resolved. This requires independently verified original human continuation authority and actual resolution, then the same `unit resume` with mandatory gates/review revalidation. Preserve the original owner, Accepted/history and stop packets; do not require or invent closure, start a new session, or relabel an external wait as binding clarification. The binding-only clarification path remains limited to its own contract.

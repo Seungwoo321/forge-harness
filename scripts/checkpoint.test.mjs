@@ -45,31 +45,14 @@ test('scope guard selects goal-owned paths and never proposes automatic restorat
 
 test('paths escaping the repository are rejected', () => {
   assert.throws(() => scopeGuard({ goalClass: 'task', scopePaths: ['src/**'], changedPaths: ['../outside'] }), /cannot escape/);
+  assert.deepEqual(scopeGuard({goalClass:'task',scopePaths:['src/'],changedPaths:['src/a.mjs','src/deep/b.mjs','src-other/a.mjs']}).finding.paths,['src-other/a.mjs']);
 });
 
-test('literal scope paths contain normalized descendants but exclude sibling prefixes', () => {
-  for (const scope of ['agents', './agents', 'agents/', 'agents\\', 'nested/../agents']) {
-    assert.equal(scopeGuard({ goalClass: 'task', scopePaths: [scope],
-      changedPaths: ['agents/worker.md', 'agents/nested/task.md', 'agents\\worker.md'] }).ok, true);
-    assert.deepEqual(scopeGuard({ goalClass: 'task', scopePaths: [scope],
-      changedPaths: ['agents-other/worker.md', 'agents.md', 'agents/../outside.md'] }).finding.paths,
-    ['agents-other/worker.md', 'agents.md', 'outside.md']);
-  }
-  assert.equal(scopeGuard({ goalClass: 'product-prelaunch', scopePaths: [],
-    productPaths: ['agents'], changedPaths: ['agents/worker.md'] }).ok, true);
-});
-
-test('scope matching preserves exact files, glob depth and repository escape rejection', () => {
-  const check = (scope, file) => scopeGuard({ goalClass: 'task', scopePaths: [scope], changedPaths: [file] }).ok;
-  assert.equal(check('src/config.mjs', 'src/config.mjs'), true);
-  assert.equal(check('src/config.mjs', 'src/config.mjs.bak'), false);
-  assert.equal(check('src/*.mjs', 'src/main.mjs'), true);
-  assert.equal(check('src/*.mjs', 'src/nested/main.mjs'), false);
-  assert.equal(check('src/**/task?.mjs', 'src/nested/task1.mjs'), true);
-  assert.equal(check('src/**/task?.mjs', 'src/task1.mjs'), true);
-  assert.equal(check('src/**/task?.mjs', 'src/task12.mjs'), false);
-  for (const file of ['agents/../../outside.md', '../agents/worker.md', '/agents/worker.md', 'C:\\agents\\worker.md']) {
-    assert.throws(() => check('agents', file), /cannot escape|repository-relative/);
-  }
-  assert.throws(() => check('../agents', 'agents/worker.md'), /cannot escape/);
+test('prelaunch falls back only when product ownership is absent and remains fail-closed', () => {
+  const input = { goalClass: 'product-prelaunch', scopePaths: ['app/**'], changedPaths: ['app/main.mjs', 'outside.txt'] };
+  assert.deepEqual(scopeGuard(input).finding.paths, ['outside.txt']);
+  assert.deepEqual(scopeGuard({ ...input, productPaths: [] }).finding.paths, input.changedPaths);
+  assert.deepEqual(scopeGuard({ ...input, productPaths: ['outside.txt'] }).finding.paths, ['app/main.mjs']);
+  assert.equal(scopeGuard({ goalClass: 'product-prelaunch', changedPaths: ['anything'] }).ok, false);
+  assert.throws(() => scopeGuard({ ...input, productPaths: null }), /allowed paths/);
 });

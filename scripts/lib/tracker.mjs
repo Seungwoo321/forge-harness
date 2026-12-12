@@ -1,6 +1,6 @@
-import { validateTaskReceipt } from './session-task.mjs';
+import { effectArgsDigest } from './approvals.mjs';
 import { validateAcceptedContent } from './delivery.mjs';
-import { readOnlyProfile, readyToClose, verifyProfileCompletion } from './profile-completion.mjs';
+import { verifyExternalDeliveryBoundary } from './acceptance-correction.mjs';
 import { appendFile, mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { transitionRecord } from './unit-state.mjs';
@@ -96,13 +96,10 @@ export async function projectUnit(record, adapter, queue) {
   }
 }
 
-async function revalidateTerminalTarget({ store, unit, git, verifyTerminalSeal }) {
+async function revalidateTerminalTarget({ store, unit, git, provider, now }) {
   const record = await store.read(unit);
-  if (verifyTerminalSeal) {
-    if (!(await verifyTerminalSeal(record))) throw errorWithCode('ACCEPTANCE_SEAL_CHANGED', 'sealed completion target changed');
-    return record;
-  }
   if (!record?.accepted || record.state !== 'Delivered') return record;
+  await verifyExternalDeliveryBoundary({ store, unit, adapters: { git, provider, now } });
   if (typeof git?.inspectUnit !== 'function') throw errorWithCode('ADAPTER_MISSING', 'terminal completion requires Git inspection');
   return store.update(unit, async current => {
     if (!current.accepted || current.state !== 'Delivered') return current;
@@ -111,11 +108,17 @@ async function revalidateTerminalTarget({ store, unit, git, verifyTerminalSeal }
   });
 }
 
-export async function projectTerminalUnit({ store, unit, adapter, queue, now, git, verifyTerminalSeal }) {
-  let record = await revalidateTerminalTarget({ store, unit, git, verifyTerminalSeal });
+// Deferred criteria block close unless the unit hands remaining goal work to a recorded next unit,
+// whose handoff carries them forward.
+function blocksOnDeferred(record) {
+  return (record.acceptance ?? []).some(item => item.status === 'deferred') && !record.next?.unit;
+}
+
+export async function projectTerminalUnit({ store, unit, adapter, queue, now, git, provider }) {
+  let record = await revalidateTerminalTarget({ store, unit, git, provider, now });
   if (!record) throw errorWithCode('UNIT_NOT_FOUND', `unit not found: ${unit}`);
-  if (!readyToClose(record)) throw errorWithCode('INVALID_TRANSITION', 'unit profile completion is not ready to close');
-  if ((record.acceptance ?? []).some(item => item.status === 'deferred')) throw errorWithCode('DEFERRED_ACCEPTANCE', 'deferred acceptance criteria prevent close');
+  if (record.state !== 'Delivered') throw errorWithCode('INVALID_TRANSITION', 'only Delivered units can close');
+  if (blocksOnDeferred(record)) throw errorWithCode('DEFERRED_ACCEPTANCE', 'deferred acceptance criteria prevent close');
   if ((record.openDecisions ?? []).some(item => !item.answer)) throw errorWithCode('OPEN_DECISIONS', 'open decisions prevent close');
   if (!record.tracker) return { projected: true, record };
   const requested = record.terminalProjection;
@@ -136,16 +139,26 @@ export async function projectTerminalUnit({ store, unit, adapter, queue, now, gi
   return { projected: true, record };
 }
 
-export async function commitTerminalClose({ store, unit, git, sessionStart, sessionInput, verifyManagedClosure, verifyTerminalSeal }) {
-  const record = await revalidateTerminalTarget({ store, unit, git, verifyTerminalSeal });
+export async function commitTerminalClose({ store, unit, git, provider, now, sessionStart, sessionClose, sessionRetention }) {
+  const record = await revalidateTerminalTarget({ store, unit, git, provider, now });
   if (record?.state === 'SelfGated') return record;
-  return await store.update(unit, async current => {
-    if (verifyTerminalSeal && !(await verifyTerminalSeal(current))) throw errorWithCode('ACCEPTANCE_SEAL_CHANGED', 'sealed completion target changed');
-    if (current.managedGoal && (typeof verifyManagedClosure !== 'function' || !(await verifyManagedClosure(current)))) throw errorWithCode('GOAL_SUPERVISOR_REQUIRED', 'managed units close only after supervisor proof');
-    if (!readyToClose(current)) throw errorWithCode('INVALID_TRANSITION', 'terminal close requires verified profile completion');
+  return await store.update(unit, current => {
+    if (current.state === 'Closed' && current.sessionFinalization && sessionClose?.result?.closed === true
+      && sessionClose.result.sessionId === current.sessionFinalization.owner.sessionId
+      && sessionClose.result.incarnationId === current.sessionFinalization.owner.incarnationId) return current;
+    if (current.state !== 'Delivered') throw errorWithCode('INVALID_TRANSITION', 'terminal close requires a Delivered unit');
+    const continuation = current.next?.sameSession === true && current.goalContinuation?.goalId === current.continuity?.goalId
+      && current.next.unit === current.goalContinuation?.nextUnit && current.next.unit === current.sameSessionContinuation?.nextUnit;
+    if (current.continuityRequired && !current.goalCompletion && !current.next?.handoff && !continuation) throw errorWithCode('CONTINUITY_REQUIRED', 'goal completion or verified successor is required');
+    const retained = sessionRetention?.ownership === 'existing'
+      && effectArgsDigest(sessionRetention) === effectArgsDigest(current.sessionFinalization?.retainedOwner ?? null)
+      && current.sessionFinalization?.ownerRetained === true
+      && ['completed','duplicate','reconciled'].includes(current.sessionFinalization?.deliveryReceipt?.status);
+    if (current.sessionFinalization && !retained && (!['completed', 'duplicate', 'reconciled'].includes(sessionClose?.status)
+      || sessionClose.result?.closed !== true || sessionClose.result.sessionId !== current.sessionFinalization.owner.sessionId
+      || sessionClose.result.incarnationId !== current.sessionFinalization.owner.incarnationId)) throw errorWithCode('SESSION_CLOSE_PENDING', 'exact owner closure must be verified');
     if (current.next?.handoff && (!['completed', 'duplicate', 'reconciled'].includes(sessionStart?.status) || !sessionStart.result?.sessionId)) throw errorWithCode('SUCCESSOR_PENDING', 'successor start must be confirmed before close');
-    if (current.next?.handoff && !current.managedGoal) validateTaskReceipt(sessionStart.result, sessionInput);
-    if ((current.acceptance ?? []).some(item => item.status === 'deferred')) throw errorWithCode('DEFERRED_ACCEPTANCE', 'deferred acceptance criteria prevent close');
+    if (blocksOnDeferred(current)) throw errorWithCode('DEFERRED_ACCEPTANCE', 'deferred acceptance criteria prevent close');
     if (current.tracker && !current.terminalProjection) throw errorWithCode('INVALID_TRANSITION', 'terminal projection intent is missing');
     return transitionRecord({
       ...current,
@@ -155,30 +168,22 @@ export async function commitTerminalClose({ store, unit, git, sessionStart, sess
   });
 }
 
-export async function closeDeliveredUnit({ store, unit, adapter, queue, now, git, stateRoot, adapters }) {
-  const before = await store.read(unit);
-  if (before?.managedGoal || before?.next?.handoff) return { ...before, closePending: true };
-  const record = await revalidateTerminalTarget({ store, unit, git });
-  if (record?.managedGoal || record?.next?.handoff || record?.state === 'SelfGated') return { ...record, closePending: true };
-  const verifyTerminalSeal = readOnlyProfile(record) ? async current => {
-    await verifyProfileCompletion({ stateRoot, record: current, adapters }); return true;
-  } : undefined;
-  const projected = await projectTerminalUnit({ store, unit, adapter, queue, now, git, verifyTerminalSeal });
+export async function closeDeliveredUnit({ store, unit, adapter, queue, now, git, provider }) {
+  const record = await revalidateTerminalTarget({ store, unit, git, provider, now });
+  if (record?.next?.handoff || record?.sessionFinalization || record?.continuityRequired || record?.state === 'SelfGated') return { ...record, closePending: true };
+  const projected = await projectTerminalUnit({ store, unit, adapter, queue, now, git, provider });
   if (!projected.projected) return { ...projected.record, closePending: true };
-  const closed = await commitTerminalClose({ store, unit, git, verifyTerminalSeal });
+  const closed = await commitTerminalClose({ store, unit, git, provider, now });
   return closed.state === 'Closed' ? closed : { ...closed, closePending: true };
 }
 
-export async function reconcileProjectionQueue({ queue, store, adapter, now, git, stateRoot, adapters }) {
+export async function reconcileProjectionQueue({ queue, store, adapter, now, git, provider }) {
   const outcomes = [];
   for (const entry of await queue.pending()) {
     try {
       if (entry.terminal) {
-        const existing = await store.read(entry.unit);
-        if (existing?.managedGoal || existing?.next?.handoff) throw errorWithCode('SUCCESSOR_PENDING', 'terminal transfer projection is reconciled by its verified finish path');
-        const target = await revalidateTerminalTarget({ store, unit: entry.unit, git });
-        if (!readyToClose(target)) throw errorWithCode('INVALID_TRANSITION', 'terminal projection requires current profile completion');
-        if (readOnlyProfile(target)) await verifyProfileCompletion({ stateRoot, record: target, adapters });
+        const target = await revalidateTerminalTarget({ store, unit: entry.unit, git, provider, now });
+        if (target?.state !== 'Delivered') throw errorWithCode('INVALID_TRANSITION', 'terminal projection requires current Delivered acceptance');
       }
       if (!adapter || typeof adapter.read !== 'function' || typeof adapter.project !== 'function') {
         throw errorWithCode('ADAPTER_MISSING', 'tracker adapter must implement read and project');
@@ -190,9 +195,9 @@ export async function reconcileProjectionQueue({ queue, store, adapter, now, git
       await queue.projected(entry);
       if (entry.terminal) {
         const current = await store.read(entry.unit);
-        if (readyToClose(current) && current.terminalProjection?.revision === entry.projection.revision) {
+        if (current?.state === 'Delivered' && current.terminalProjection?.revision === entry.projection.revision) {
           await store.update(entry.unit, record => ({ ...record, tracker: { ...record.tracker, projected: true, projectionRevision: entry.projection.revision } }));
-          if (!current.managedGoal && !current.next?.handoff) await closeDeliveredUnit({ store, unit: entry.unit, adapter, queue, now, git, stateRoot, adapters });
+          if (!current.next?.handoff && !current.sessionFinalization) await commitTerminalClose({ store, unit: entry.unit, git, provider, now });
         }
       }
       outcomes.push({ id: entry.id, status: 'projected' });

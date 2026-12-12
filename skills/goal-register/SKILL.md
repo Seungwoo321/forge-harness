@@ -1,10 +1,12 @@
 ---
 name: goal-register
-description: Register an approved overall goal through the public control plane.
+description: Register the overall goal and bind it to the resolved execution policy.
 ---
 
-# goal-register
+# Register a goal
 
-Resolve the installed package root two directories above this skill. In the user's project cwd, run the package's `scripts/goal.mjs create <goal-id> --state-root <state-root> --adapters <module> --request <file>` through Node. Preserve the exact state root and adapter module across calls. Read `goal show <goal-id>` through the same executable to inspect durable state.
+Use the installed package's `scripts/unit.mjs` in the project cwd. Prepare a JSON request with `goal` (`id`, `objective`, `criteria`, `remaining`, `status: active`) and `source` (absolute path and SHA-256 digest of the user-authorized goal document). Work policy supplies `session.runtime`, `provider`, `account`, `model`, `effort`, and `argv`; do not invent them or store secrets in policy. Use `goal create <id> --request <file>` with the same policy roots used for units. Verify with `goal show <id>`. List approved units in execution order and bind each through `goalId` in its start request. Add later approved work using `goal-add-work`. Do not modify goal state files directly.
 
-The request contains id, objective, criteria [{id,text}], work [{unit,cwd,request:{path,digest},packet:{path,digest},criteria,dependsOn:[]}], policy, and approval {userInputRef,reason}. Each work criterion has goalCriterion and exactly one of acceptanceRef, evidenceRef:{kind:'observation',id}, or evidenceRef:{kind:'review',targetUnit}. Review evidence proves the independent review; it does not replace product acceptance. Every file reference is immutable. The configured provider verifies the exact user authorization. Do not infer approval or modify goal state files.
+When the user approves a work-policy change that affects an active goal's execution policy (for example a review role), apply it with `goal policy-refresh <id> --request <file> --user-input <ref> --adapters <module>`. The request holds `expectedRevision` and `reason`; the trusted provider verifies the exact authorization. Units started afterwards bind to the refreshed policy; do not recreate the goal.
+
+For an already applied refresh with incorrect authority, follow `docs/policy-refresh-recovery.md` and public `goal policy-recover` with exact current bindings and a trusted original-authority/native-execution verifier. Restore only the last refresh's independently authorized previous policy, preserve the erroneous row and all history, and append the audited recovery. A relay reference or message presence is insufficient. Do not change shared policy or repeat an obsolete revision. Empty session role maps and omitted role maps compare neutrally without rewriting persisted policy.

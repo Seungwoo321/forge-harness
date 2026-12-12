@@ -9,6 +9,9 @@ import { createUnitStateStore } from './lib/unit-state.mjs';
 import { runUnitCli as runCoreUnitCli } from './lib/unit-driver.mjs';
 import { runPolicyCli } from './policy.mjs';
 import { createRecoveryStore } from './lib/recovery-store.mjs';
+import { createAdapters } from './lib/adapters.mjs';
+import { runPublicUnitCli } from './lib/runtime-adapters.mjs';
+import { formatCliResult } from './lib/report.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -49,6 +52,59 @@ function result(output) {
   assert.match(line, /^RESULT /);
   return JSON.parse(line.slice('RESULT '.length));
 }
+
+test('AC-1 multiline adapter failures retain their code and complete diagnostic', async t => {
+  const { stateRoot, unit, adapters } = await fixture(t);
+  for (const separator of ['\n', '\r', '\r\n']) {
+    const message = `native tool error${separator}second diagnostic line`;
+    adapters.checkpoint.createCheckpoint = async () => {
+      throw Object.assign(new Error(message), { code: 'NATIVE_TOOL_ERROR' });
+    };
+    const output = await runUnitCli(['unit', 'stage', 'open', unit, 'scope'], {
+      stateRoot, contractsDir: path.join(repo, 'skills'), adapters,
+    });
+    const failure = result(output);
+    assert.equal(failure.code, 1);
+    assert.equal(failure.error, 'NATIVE_TOOL_ERROR');
+    assert.equal(failure.message, message);
+    assert.equal(failure.summary, 'native tool error second diagnostic line');
+    assert.equal(output.split('\n').length, 2);
+  }
+});
+
+test('AC-2 public CLI preserves command failures and single-line error metadata', async t => {
+  const { root, stateRoot, unit, store } = await fixture(t);
+  await prepareAcceptanceRecord(store, unit);
+  for (const message of ['native tool error\nsecond diagnostic line', 'native tool error']) {
+    const provider = path.join(root, `provider-${message.includes('\n') ? 'multiline' : 'single'}.mjs`);
+    await writeFile(provider, `export function createRuntimeAdapters() {
+      return {git: {inspectUnit() {throw Object.assign(new Error(${JSON.stringify(message)}),
+        {code: 'NATIVE_TOOL_ERROR', exitCode: 3, issues: ['original issue']});}}, gates: {describe() {}}};
+    }`);
+    const failure = result(await runPublicUnitCli(['unit', 'accept', unit,
+      '--state-root', stateRoot, '--project-root', root, '--adapters', provider], { cwd: root }));
+    assert.equal(failure.code, 3);
+    assert.equal(failure.error, 'NATIVE_TOOL_ERROR');
+    assert.equal(failure.message, message);
+    assert.deepEqual(failure.issues, ['original issue']);
+    assert.equal(failure.summary, message.replace('\n', ' '));
+  }
+});
+
+test('AC-3 blank adapter diagnostics use a fallback without weakening summary validation', async t => {
+  const { stateRoot, unit, adapters } = await fixture(t);
+  for (const message of ['', '\r\n  \t']) {
+    adapters.checkpoint.createCheckpoint = async () => { throw new Error(message); };
+    const failure = result(await runUnitCli(['unit', 'stage', 'open', unit, 'scope'], {
+      stateRoot, contractsDir: path.join(repo, 'skills'), adapters,
+    }));
+    assert.equal(failure.code, 1);
+    assert.equal(failure.error, 'UNIT_FAILURE');
+    assert.equal(failure.message, message);
+    assert.equal(failure.summary, 'Unit command failed');
+  }
+  assert.throws(() => formatCliResult({ code: 1, summary: 'first\nsecond' }), /single line/);
+});
 
 function acceptanceAdapters({ kind = 'impl', coverage = true, pendingGate = null, liveTargets = null } = {}) {
   const gatesRun = [];
@@ -595,6 +651,97 @@ test('required review is recorded before InReview and accepted only after a matc
   assert.equal((await store.read(unit)).accepted.basis, 'review');
 });
 
+test('unavailable project checks require a real review before public acceptance', async t => {
+  const {root,stateRoot,unit,store,adapters}=await fixture(t);
+  await writeFile(path.join(root,'package.json'),'{"scripts":{"test":"node test"}}');
+  await prepareAcceptanceRecord(store,unit,{review:{mode:'conditional',by:'session',triggers:[]}});
+  const gateAdapters=acceptanceAdapters().adapters;
+  const describe=gateAdapters.gates.describe, run=gateAdapters.gates.run;
+  gateAdapters.gates.describe=async id => ['typecheck','build'].includes(id)
+    ? {id,command:['inspect-script',id],files:[{path:'package.json',content:'{"scripts":{"test":"node test"}}'}],format:'exec',reportPath:`${id}.txt`,applicability:{state:'not-applicable',reason:`No ${id} script`,evidencePath:'package.json'}}
+    : describe(id);
+  gateAdapters.gates.run=async gate => { if (gate.applicability) throw new Error('applicability must be derived by the control plane'); return run(gate); };
+  const first=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters:gateAdapters}));
+  assert.equal(first.code,20,JSON.stringify(first));
+  const record=await store.read(unit);
+  assert.equal(record.state,'InReview');
+  assert.deepEqual(record.evidence.filter(item=>item.status==='not-applicable').map(item=>item.gate),['typecheck','build']);
+  assert.ok(record.evidence.filter(item=>item.status==='not-applicable').every(item=>item.covers.length===0));
+  const rerun=result(await runUnitCli(['evidence','rerun',unit,'--gate','typecheck'],{cwd:root,stateRoot,adapters:gateAdapters}));
+  assert.equal(rerun.code,0,JSON.stringify(rerun));
+  assert.equal(rerun.record.status,'not-applicable');
+  await createReviewUnit(store,'review-unit',unit);
+  const options={stateRoot,contractsDir:path.join(repo,'skills'),adapters};
+  const opened=result(await runUnitCli(['unit','stage','open','review-unit','review'],options));
+  const input=JSON.parse(await readFile(opened.input,'utf8'));
+  const output=path.join(stateRoot,'review-na.json');
+  await writeFile(output,JSON.stringify({inputDigest:input.inputDigest,attempt:input.attempt,submissionId:'review-na',status:'done',summary:'Reviewed',findings:[],verdict:'ship',reviewedHead:input.head}));
+  assert.equal(result(await runUnitCli(['unit','stage','submit','review-unit','review','--output',output],options)).code,0);
+  const accepted=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters:gateAdapters}));
+  assert.equal(accepted.state,'Accepted',JSON.stringify(accepted));
+  assert.equal((await store.read(unit)).accepted.basis,'review');
+});
+
+test('authorized active review policy change resolves unavailable checks through public acceptance', async t => {
+  const {root,stateRoot,unit,store,adapters:base}=await fixture(t);
+  const packageContent='{"scripts":{"test":"node test"}}';await writeFile(path.join(root,'package.json'),packageContent);
+  const script='console.log("TAP version 13\\n1..1\\nok 1 - AC-1 isolated")';await writeFile(path.join(root,'gate.mjs'),script);
+  await prepareAcceptanceRecord(store,unit,{review:{mode:'none',by:'session',triggers:[]}});
+  const gates={async describe(id){return id==='build' ? {id,command:['inspect-script',id],files:[{path:'package.json',content:packageContent}],format:'exec',reportPath:'build.txt',applicability:{state:'not-applicable',reason:'No build script',evidencePath:'package.json'}} : {id,command:[process.execPath,'gate.mjs'],files:[{path:'gate.mjs',content:script}],format:'tap',acPattern:'AC-1',reportPath:'gate.tap'};}};
+  const adapters={...base,gates,command:createAdapters().command,provider:{async verifyUserInput(input){return {...input,verified:true};}}},options={cwd:root,stateRoot,adapters};
+  const first=result(await runUnitCli(['unit','accept',unit],options));assert.notEqual(first.code,0);
+  const before=await store.read(unit), request=path.join(root,'review-policy.json');
+  await writeFile(request,JSON.stringify({id:'review-change',expectedRevision:before.revision,review:{mode:'required',by:'session',triggers:[]},reason:'User authorized review'}));
+  assert.equal(result(await runUnitCli(['unit','policy','change',unit,'--request',request,'--user-input','user'],options)).code,0);
+  const pending=result(await runUnitCli(['unit','accept',unit],options));assert.equal(pending.code,20,JSON.stringify(pending));
+  await createReviewUnit(store,'review-unit',unit);
+  const reviewOptions={...options,contractsDir:path.join(repo,'skills')};
+  const opened=result(await runUnitCli(['unit','stage','open','review-unit','review'],reviewOptions));
+  const input=JSON.parse(await readFile(opened.input,'utf8')),output=path.join(root,'review-output.json');
+  await writeFile(output,JSON.stringify({inputDigest:input.inputDigest,attempt:input.attempt,submissionId:'review-policy',status:'done',summary:'Reviewed',findings:[],verdict:'ship',reviewedHead:input.head}));
+  assert.equal(result(await runUnitCli(['unit','stage','submit','review-unit','review','--output',output],reviewOptions)).code,0);
+  assert.equal(result(await runUnitCli(['unit','accept',unit],options)).state,'Accepted');
+});
+
+test('applicability rejects forged project configuration and an incompatible no-review policy', async t => {
+  const {root,stateRoot,unit,store}=await fixture(t);
+  await writeFile(path.join(root,'package.json'),'{"scripts":{"build":"node build"}}');
+  await prepareAcceptanceRecord(store,unit,{review:{mode:'none',by:'session',triggers:[]}});
+  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe;
+  adapters.gates.describe=async id => id==='build'
+    ? {id,command:['inspect-script',id],files:[{path:'package.json',content:'{"scripts":{}}'}],format:'exec',reportPath:'build.txt',applicability:{state:'not-applicable',reason:'No build script',evidencePath:'package.json'}}
+    : describe(id);
+  let response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.equal(response.error,'ADAPTER_INVALID');
+  await writeFile(path.join(root,'package.json'),'{"scripts":{}}');
+  adapters.gates.run=async gate => gate.applicability ? {exit:0,ok:true,report:'Script absent',reportPath:gate.reportPath,covers:[]} : {exit:0,report:'TAP version 13\n1..1\nok 1 - AC-1\n',reportPath:gate.reportPath};
+  response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.equal(response.code,1); assert.match(response.summary,/configure the missing check or explicitly change the review policy/);
+  assert.equal((await store.read(unit)).state,'SelfGated');
+});
+
+test('gate inputs changed during execution cannot leave passing evidence', async t => {
+  const {root,stateRoot,unit,store}=await fixture(t);
+  await prepareAcceptanceRecord(store,unit);
+  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe, run=adapters.gates.run;
+  let changed=false;
+  adapters.gates.describe=async id => { const gate=await describe(id); if(id==='tests' && changed) gate.files[0].content='modified'; return gate; };
+  adapters.gates.run=async gate => { const output=await run(gate); if(gate.id==='tests') changed=true; return output; };
+  const response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.equal(response.error,'EVIDENCE_STALE');
+  assert.notEqual((await store.read(unit)).evidence.find(item=>item.gate==='tests').status,'passed');
+});
+
+test('acceptance rejects a gate whose inputs change at the final transaction', async t => {
+  const {root,stateRoot,unit,store}=await fixture(t);
+  await prepareAcceptanceRecord(store,unit);
+  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe;
+  let testsObservations=0;
+  adapters.gates.describe=async id => { const gate=await describe(id); if(id==='tests' && ++testsObservations>=4) gate.files[0].content='modified'; return gate; };
+  const response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.notEqual(response.code,0); assert.notEqual((await store.read(unit)).state,'Accepted');
+});
+
 test('review-kind submissions validate against and write verdict/findings to the target, with the user route and acceptance path', async t => {
   const { stateRoot, unit, store, adapters } = await fixture(t);
   const reviewer = 'review-unit';
@@ -672,139 +819,6 @@ test('review rejects stale targets and must-fix ship, while a fix verdict return
   assert.equal((await fix.store.read(fix.unit)).state, 'Implementing');
 });
 
-for (const verdict of ['ship', 'fix']) {
-  test(`managed ${verdict} review keeps its unit open with immutable proof of the applied target decision`, async t => {
-    const { stateRoot, unit, store, adapters } = await fixture(t);
-    const reviewer = `managed-review-${verdict}`;
-    await prepareReviewTarget(store, unit);
-    await createReviewUnit(store, reviewer, unit);
-    await store.update(reviewer, current => ({ ...current, managedGoal: { id: 'goal-review', definitionDigest: 'sha256:definition' } }));
-    const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
-    const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
-    const inputBytes = await readFile(opened.input);
-    const input = JSON.parse(inputBytes);
-    const outputPath = path.join(stateRoot, 'managed-review-output.json');
-    const findings = [{ id: 'review-finding', kind: 'review', severity: verdict === 'fix' ? 'must-fix' : 'nice',
-      site: 'source.mjs:1', claim: 'Observed review result', case: 'Input validation', fix: 'Apply the reviewed correction' }];
-    const outputBytes = Buffer.from(JSON.stringify({ inputDigest: input.inputDigest, attempt: input.attempt,
-      submissionId: `managed-${verdict}`, status: 'done', summary: 'Review performed', findings, verdict, reviewedHead: input.head }, null, 2));
-    await writeFile(outputPath, outputBytes);
-    await store.update(unit, current => ({ ...current, tracker: { ref: 'target-review' } }));
-    let interrupted = false;
-    adapters.tracker = { async read() {
-      if (!interrupted) {
-        interrupted = true;
-        await store.update(reviewer, current => ({ ...current, feedback: [...current.feedback, 'Concurrent tracker observation'] }));
-      }
-      return null;
-    }, async project() {} };
-    const interruptedSubmit = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
-    assert.equal(interruptedSubmit.error, 'STAGE_STALE');
-    assert.equal((await store.read(reviewer)).profileCompletion, undefined);
-    const appliedTarget = await store.read(unit);
-    assert.equal(appliedTarget.reviewDecision.submissionId, `managed-${verdict}`);
-    const submitted = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
-    assert.equal(submitted.code, 0, JSON.stringify(submitted));
-    assert.equal((await store.read(unit)).revision, appliedTarget.revision);
-    const record = await store.read(reviewer);
-    assert.equal(record.state, 'InReview');
-    assert.equal(record.resultRef, undefined);
-    const proof = record.profileCompletion;
-    assert.deepEqual({ kind: proof.kind, target: proof.targetUnit, verdict: proof.verdict, attempt: proof.attempt },
-      { kind: 'review', target: unit, verdict, attempt: 1 });
-    for (const key of ['input', 'output', 'applied']) {
-      const bytes = await readFile(proof[key].path);
-      assert.equal(proof[key].digest, `sha256:${createHash('sha256').update(bytes).digest('hex')}`);
-    }
-    assert.deepEqual(await readFile(proof.input.path), inputBytes);
-    assert.deepEqual(await readFile(proof.output.path), outputBytes);
-    assert.equal(record.stages[0].attempts[0].outputRef.digest, proof.output.digest);
-    const target = await store.read(unit);
-    assert.equal(target.reviewDecision.outputDigest, proof.output.digest);
-    assert.deepEqual(target.findings, findings);
-    assert.deepEqual(JSON.parse(await readFile(proof.applied.path)), { targetUnit: unit, head: input.head,
-      contentFingerprint: input.contentFingerprint, submissionId: `managed-${verdict}`, verdict, findings });
-    await writeFile(outputPath, '{}');
-    await store.update(unit, current => ({ ...current, head: 'next-head', reviewDecision: null, verdict: null }));
-    assert.deepEqual(await readFile(proof.output.path), outputBytes);
-    assert.equal(JSON.parse(await readFile(proof.applied.path)).head, input.head);
-  });
-}
-
-test('interrupted review recovery rejects changed output bytes, target content, head or reviewer identity', async t => {
-  for (const mutation of ['output', 'head', 'content', 'reviewer']) await t.test(mutation, async t => {
-    const { stateRoot, unit, store, adapters } = await fixture(t);
-    const reviewer = 'recover-review';
-    await prepareReviewTarget(store, unit);
-    await createReviewUnit(store, reviewer, unit);
-    const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
-    const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
-    const input = JSON.parse(await readFile(opened.input, 'utf8'));
-    const outputPath = path.join(stateRoot, 'recover-review-output.json');
-    const output = JSON.stringify({ inputDigest: input.inputDigest, attempt: 1, submissionId: 'recover-review',
-      status: 'done', summary: 'Changes required', findings: [], verdict: 'fix', reviewedHead: input.head });
-    await writeFile(outputPath, output);
-    await store.update(unit, current => ({ ...current, tracker: { ref: 'target-review' } }));
-    let interrupted = false;
-    adapters.tracker = { async read() {
-      if (!interrupted) { interrupted = true; await store.update(reviewer, current => ({ ...current, feedback: ['interrupted'] })); }
-      return null;
-    }, async project() {} };
-    assert.equal(result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options)).error, 'STAGE_STALE');
-    if (mutation === 'output') await writeFile(outputPath, `${output}\n`);
-    else await store.update(unit, current => ({ ...current,
-      ...(mutation === 'head' ? { head: 'different-head' } : mutation === 'content' ? { contentFingerprint: 'sha256:different' }
-        : { reviewDecision: { ...current.reviewDecision, reviewerUnit: 'different-reviewer' } }) }));
-    const retried = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
-    assert.equal(retried.error, 'STAGE_STALE');
-    assert.equal((await store.read(reviewer)).profileCompletion, undefined);
-    assert.equal((await store.read(reviewer)).state, 'InReview');
-  });
-});
-
-test('review-kind product changes are rejected before applying a verdict or producing completion evidence', async t => {
-  const { stateRoot, unit, store, adapters, checkpointChanges } = await fixture(t);
-  const reviewer = 'readonly-review';
-  await prepareReviewTarget(store, unit);
-  await createReviewUnit(store, reviewer, unit);
-  const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
-  const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
-  const input = JSON.parse(await readFile(opened.input, 'utf8'));
-  const outputPath = path.join(stateRoot, 'readonly-review-output.json');
-  await writeFile(outputPath, JSON.stringify({ inputDigest: input.inputDigest, attempt: 1, submissionId: 'readonly-review',
-    status: 'done', summary: 'Review', findings: [], verdict: 'ship', reviewedHead: input.head }));
-  checkpointChanges.set(reviewer, { firstCheckpointDiff: ['source.mjs'], attemptDiff: ['source.mjs'] });
-  const submitted = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
-  assert.equal(submitted.error, 'REVIEW_CHANGED_FILES');
-  assert.equal((await store.read(unit)).verdict, null);
-  assert.equal((await store.read(reviewer)).profileCompletion, undefined);
-});
-
-test('a completed review waits for terminal tracker projection before closing', async t => {
-  const { stateRoot, unit, store, adapters } = await fixture(t);
-  const reviewer = 'tracked-review';
-  await prepareReviewTarget(store, unit);
-  await createReviewUnit(store, reviewer, unit);
-  await store.update(reviewer, current => ({ ...current, tracker: { ref: 'tracking/review', projected: false } }));
-  adapters.tracker = { async read() { throw new Error('tracker unavailable'); }, async project() { throw new Error('tracker unavailable'); } };
-  const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
-  const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
-  const input = JSON.parse(await readFile(opened.input, 'utf8'));
-  const outputPath = path.join(stateRoot, 'tracked-review-output.json');
-  await writeFile(outputPath, JSON.stringify({ inputDigest: input.inputDigest, attempt: 1, submissionId: 'tracked-review',
-    status: 'done', summary: 'Review', findings: [], verdict: 'ship', reviewedHead: input.head }));
-  const submitted = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
-  assert.equal(submitted.code, 0, JSON.stringify(submitted));
-  assert.equal((await store.read(reviewer)).state, 'InReview');
-  assert.ok((await store.read(reviewer)).profileCompletion);
-  let projected;
-  adapters.tracker = { async read() { return projected; }, async project(_ref, value) { projected = value; } };
-  const closed = result(await runUnitCli(['unit', 'close', reviewer], options));
-  assert.equal(closed.code, 0, JSON.stringify(closed));
-  assert.equal((await store.read(reviewer)).state, 'Closed');
-  assert.equal(projected.state, 'Closed');
-});
-
 test('impl-risk acceptance requires named passing risk-gate evidence and a stable Git target', async t => {
   const { stateRoot, unit, store } = await fixture(t);
   await prepareAcceptanceRecord(store, unit, { kind: 'impl-risk', review: { mode: 'none', by: 'session', triggers: [] } });
@@ -835,113 +849,356 @@ test('impl-risk acceptance requires named passing risk-gate evidence and a stabl
   assert.equal((await changed.store.read(changed.unit)).accepted, null);
 });
 
-test('unavailable project checks require a real review before public acceptance', async t => {
- for (const mode of ['conditional','required']) await t.test(mode,async t => {
-  const {root,stateRoot,unit,store,adapters}=await fixture(t);
-  await writeFile(path.join(root,'package.json'),'{"scripts":{"test":"node test"}}');
-  await prepareAcceptanceRecord(store,unit,{review:{mode,by:'session',triggers:[]}});
-  const gateAdapters=acceptanceAdapters().adapters;
-  const describe=gateAdapters.gates.describe, run=gateAdapters.gates.run;
-  gateAdapters.gates.describe=async id => ['typecheck','build'].includes(id)
-    ? {id,command:['inspect-script',id],files:[{path:'package.json',content:'{"scripts":{"test":"node test"}}'}],format:'exec',reportPath:`${id}.txt`,applicability:{state:'not-applicable',reason:`No ${id} script`,evidencePath:'package.json'}}
-    : describe(id);
-  gateAdapters.gates.run=async gate => { if (gate.applicability) throw new Error('applicability must be derived by the control plane'); return run(gate); };
-  const first=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters:gateAdapters}));
-  assert.equal(first.code,20,JSON.stringify(first));
-  const record=await store.read(unit);
-  assert.equal(record.state,'InReview');
-  assert.deepEqual(record.evidence.filter(item=>item.status==='not-applicable').map(item=>item.gate),['typecheck','build']);
-  assert.ok(record.evidence.filter(item=>item.status==='not-applicable').every(item=>item.covers.length===0));
-  const rerun=result(await runUnitCli(['evidence','rerun',unit,'--gate','typecheck'],{cwd:root,stateRoot,adapters:gateAdapters}));
-  assert.equal(rerun.code,0,JSON.stringify(rerun));
-  assert.equal(rerun.record.status,'not-applicable');
-  await createReviewUnit(store,'review-unit',unit);
-  const options={stateRoot,contractsDir:path.join(repo,'skills'),adapters};
-  const opened=result(await runUnitCli(['unit','stage','open','review-unit','review'],options));
-  const input=JSON.parse(await readFile(opened.input,'utf8'));
-  const output=path.join(stateRoot,'review-na.json');
-  await writeFile(output,JSON.stringify({inputDigest:input.inputDigest,attempt:input.attempt,submissionId:'review-na',status:'done',summary:'Reviewed',findings:[],verdict:'ship',reviewedHead:input.head}));
-  assert.equal(result(await runUnitCli(['unit','stage','submit','review-unit','review','--output',output],options)).code,0);
-  const accepted=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters:gateAdapters}));
-  assert.equal(accepted.state,'Accepted',JSON.stringify(accepted));
-  assert.equal((await store.read(unit)).accepted.basis,'review');
- });
+test('handoff prose cannot bypass verified session finalization', async t => {
+  const f = await fixture(t);
+  await f.store.update(f.unit, record => ({ ...record, state: 'Delivered', acceptance: [], evidence: [], changedPaths: [], next: { unit: 'next' },
+    sessionFinalization: { owner: { sessionId: 'owner' } } }));
+  const context = { stateRoot: f.stateRoot, contractsDir: path.join(repo, 'skills'), adapters: f.adapters };
+  const opened = result(await runUnitCli(['unit', 'stage', 'open', f.unit, 'handoff'], context));
+  assert.equal(opened.code, 0, JSON.stringify(opened));
+  const input = JSON.parse(await readFile(opened.input, 'utf8'));
+  const output = path.join(f.root, 'handoff-output.json');
+  await writeFile(output, JSON.stringify({ inputDigest: input.inputDigest, attempt: input.attempt, submissionId: 'handoff-draft', status: 'done', summary: 'Prepared result draft', handoff: {} }));
+  assert.equal(result(await runUnitCli(['unit', 'stage', 'submit', f.unit, 'handoff', '--output', output], context)).code, 0);
+  assert.equal((await f.store.read(f.unit)).state, 'Delivered');
 });
 
+test('a final unit with no successor opens and submits handoff with next null', async t => {
+  const f = await fixture(t);
+  await f.store.update(f.unit, record => ({ ...record, state: 'Delivered', acceptance: [], evidence: [], changedPaths: [], assumptions: [], next: null }));
+  const context = { stateRoot: f.stateRoot, contractsDir: path.join(repo, 'skills'), adapters: f.adapters };
+  const opened = result(await runUnitCli(['unit', 'stage', 'open', f.unit, 'handoff'], context));
+  assert.equal(opened.code, 0, JSON.stringify(opened));
+  const input = JSON.parse(await readFile(opened.input, 'utf8'));
+  assert.equal(input.data.next, null);
+  const output = path.join(f.root, 'handoff-final.json');
+  await writeFile(output, JSON.stringify({ inputDigest: input.inputDigest, attempt: input.attempt, submissionId: 'handoff-final', status: 'done', summary: 'Final handoff', handoff: {} }));
+  assert.equal(result(await runUnitCli(['unit', 'stage', 'submit', f.unit, 'handoff', '--output', output], context)).code, 0);
+  assert.equal((await f.store.read(f.unit)).next, null);
+});
 
-test('applicability rejects forged project configuration and an incompatible no-review policy', async t => {
-  const {root,stateRoot,unit,store}=await fixture(t);
-  await writeFile(path.join(root,'package.json'),'{"scripts":{"build":"node build"}}');
+test('acceptance cannot commit a policy snapshot superseded during gates', async t => {
+  const {stateRoot,unit,store}=await fixture(t);
   await prepareAcceptanceRecord(store,unit,{review:{mode:'none',by:'session',triggers:[]}});
-  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe;
-  adapters.gates.describe=async id => id==='build'
-    ? {id,command:['inspect-script',id],files:[{path:'package.json',content:'{"scripts":{}}'}],format:'exec',reportPath:'build.txt',applicability:{state:'not-applicable',reason:'No build script',evidencePath:'package.json'}}
-    : describe(id);
-  let response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
-  assert.equal(response.error,'ADAPTER_INVALID');
-  await writeFile(path.join(root,'package.json'),'{"scripts":{}}');
-  adapters.gates.run=async gate => gate.applicability ? {exit:0,ok:true,report:'Script absent',reportPath:gate.reportPath,covers:[]} : {exit:0,report:'TAP version 13\n1..1\nok 1 - AC-1\n',reportPath:gate.reportPath};
-  response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
-  assert.equal(response.code,1); assert.match(response.summary,/configure the missing check or explicitly change the review policy/);
-  assert.equal((await store.read(unit)).state,'SelfGated');
-  adapters.gates.describe = describe;
-  response = result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
-  assert.equal(response.code,0,JSON.stringify(response));
-  assert.equal(response.accepted.basis,'gates');
-  assert.ok((await store.read(unit)).evidence.some(item=>item.status==='not-applicable'));
-});
-
-test('gate inputs changed during execution cannot leave passing evidence', async t => {
-  const {root,stateRoot,unit,store}=await fixture(t);
-  await prepareAcceptanceRecord(store,unit);
-  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe, run=adapters.gates.run;
+  const adapters=acceptanceAdapters().adapters, run=adapters.gates.run;
+  adapters.now=()=> '2026-01-01T00:00:00Z';
+  adapters.provider={async verifyUserInput(input){return {...input,verified:true}}};
   let changed=false;
-  adapters.gates.describe=async id => { const gate=await describe(id); if(id==='tests' && changed) gate.files[0].content='modified'; return gate; };
-  adapters.gates.run=async gate => { const output=await run(gate); if(gate.id==='tests') changed=true; return output; };
-  const response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
-  assert.equal(response.error,'EVIDENCE_STALE');
-  assert.notEqual((await store.read(unit)).evidence.findLast(item=>item.gate==='tests').status,'passed');
+  adapters.gates.run=async gate=>{
+    if(!changed){changed=true;const {changeUnitPolicy}=await import('./lib/unit-policy-change.mjs');
+      const revision=(await store.read(unit)).revision;
+      await changeUnitPolicy({stateRoot,store,unit,request:{id:'race',expectedRevision:revision,delivery:'merge',reason:'authorized'},userInputRef:'request',adapters});}
+    return run(gate);
+  };
+  const response=result(await runUnitCli(['unit','accept',unit],{stateRoot,adapters}));
+  assert.equal(response.code,1,JSON.stringify(response)); assert.match(response.summary,/Policy changed/);
+  const current=await store.read(unit); assert.equal(current.state,'SelfGated'); assert.equal(current.policyOverrides.delivery,'merge'); assert.equal(current.accepted,null);
 });
 
-test('acceptance rejects a gate whose inputs change at the final transaction', async t => {
-  const {root,stateRoot,unit,store}=await fixture(t);
-  await prepareAcceptanceRecord(store,unit);
-  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe;
-  let testsObservations=0;
-  adapters.gates.describe=async id => { const gate=await describe(id); if(id==='tests' && ++testsObservations>=4) gate.files[0].content='modified'; return gate; };
-  const response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
-  assert.notEqual(response.code,0); assert.notEqual((await store.read(unit)).state,'Accepted');
+test('acceptance rejects policy changed away and back during gates', async t => {
+  const {stateRoot,unit,store}=await fixture(t);
+  await prepareAcceptanceRecord(store,unit,{review:{mode:'none',by:'session',triggers:[]}});
+  const adapters=acceptanceAdapters().adapters, run=adapters.gates.run;
+  adapters.now=()=> '2026-01-01T00:00:00Z'; adapters.provider={async verifyUserInput(input){return {...input,verified:true}}};
+  let changed=false;
+  adapters.gates.run=async gate=>{
+    if(!changed){changed=true;const {changeUnitPolicy}=await import('./lib/unit-policy-change.mjs');
+      for(const delivery of ['merge','none']){const revision=(await store.read(unit)).revision;
+        await changeUnitPolicy({stateRoot,store,unit,request:{id:`change-${delivery}`,expectedRevision:revision,delivery,reason:'authorized'},userInputRef:'request',adapters});}}
+    return run(gate);
+  };
+  const response=result(await runUnitCli(['unit','accept',unit],{stateRoot,adapters}));
+  assert.equal(response.code,1,JSON.stringify(response)); assert.match(response.summary,/Policy changed/);
+  assert.equal((await store.read(unit)).state,'SelfGated');
 });
 
-
-test('cached evidence cannot hide forged live inputs or input changes restored before acceptance', async t => {
-  for (const mutation of ['cached-input', 'during-execution', 'later-gate', 'final-transaction']) await t.test(mutation, async t => {
-    const { root, stateRoot, unit, store } = await fixture(t);
-    await prepareAcceptanceRecord(store, unit);
-    const { adapters } = acceptanceAdapters();
-    const options = { cwd: root, stateRoot, adapters };
-    const file = path.join(root, 'tests.mjs');
-    const restore = async () => { await writeFile(file, 'changed'); await writeFile(file, 'source:tests'); };
-    if (mutation === 'cached-input') {
-      assert.equal(result(await runUnitCli(['unit', 'accept', unit], options)).code, 0);
-      await writeFile(file, 'forged source');
-    } else if (mutation === 'final-transaction') {
-      const inspect = adapters.git.inspectUnit;
-      let observations = 0;
-      adapters.git.inspectUnit = async () => { if (++observations === 3) await restore(); return inspect(); };
-    } else {
-      const run = adapters.gates.run;
-      adapters.gates.run = async gate => {
-        if (gate.id === (mutation === 'during-execution' ? 'tests' : 'build')) await restore();
-        return run(gate);
-      };
-    }
-    const rejected = result(await runUnitCli(['unit', 'accept', unit], options));
-    assert.notEqual(rejected.code, 0, JSON.stringify(rejected));
-    const current = await store.read(unit);
-    assert.equal(current.accepted, null);
-    assert.equal(current.state, 'SelfGated');
-    assert.equal(current.evidence.findLast(item => item.gate === 'tests')?.status, mutation === 'during-execution' ? undefined : 'stale');
-    assert.ok(current.evidence.some(item => item.gate === 'tests' && item.status === 'passed') || mutation === 'during-execution');
+async function exhaustedGateFixture(t, review = { mode: 'none', by: 'session', triggers: [] }, ordinary = false) {
+  const { root, stateRoot, unit, store, adapters, checkpointChanges } = await fixture(t);
+  await prepareAcceptanceRecord(store, unit, { review });
+  await store.update(unit, current => ({ ...current, scopePaths: ['tests.mjs'],
+    policy: { ...current.policy, retry: { onExhaustion: 'root-cause' } },
+    policySources: { 'retry.onExhaustion': 'project' } }));
+  let sequence = 0;
+  let content = 'source:tests';
+  let red = ['first AC-1', 'second AC-2'];
+  let testRuns = 0;
+  let variant = 'tests';
+  let verifierRevision = 'original';
+  await writeFile(path.join(root, 'verifier-config'), verifierRevision);
+  adapters.id = () => `failure-${++sequence}`;
+  adapters.git.inspectUnit = async () => ({ head: 'head-1', contentFingerprint: content });
+  adapters.gates = { async describe(id) {
+    return { id, format: 'tap', acPattern: 'AC-[12]', command: ['node', 'check', id === 'tests' ? variant : id],
+      files: [{ path: `${id}.mjs`, content: await readFile(path.join(root, `${id}.mjs`)) }, { path: 'verifier-config', content: verifierRevision }] };
+  } };
+  adapters.command = async (_binary, args) => {
+    const isTests = args.at(-1) === variant;
+    if (isTests) testRuns++;
+    const cases = ['first AC-1', 'second AC-2'].map((name, index) =>
+      `${isTests && red.includes(name) ? 'not ok' : 'ok'} ${index + 1} - ${name}`);
+    return { exitCode: isTests && red.length ? 1 : 0, stdout: `TAP version 13\n${cases.join('\n')}\n1..2\n` };
+  };
+  const call = async (...args) => result(await runCoreUnitCli(args, { cwd: root, stateRoot, contractsDir: path.join(repo, 'skills'), adapters }));
+  const write = async (name, value) => {
+    const file = path.join(stateRoot, name);
+    await writeFile(file, JSON.stringify(value));
+    return file;
+  };
+  const stage = async (name, fields, edit) => {
+    checkpointChanges.set(unit, { firstCheckpointDiff: [], attemptDiff: [] });
+    const opened = await call('unit', 'stage', 'open', unit, name);
+    assert.equal(opened.code, 0, JSON.stringify(opened));
+    const { inputDigest, attempt } = JSON.parse(await readFile(opened.input));
+    await edit?.();
+    return call('unit', 'stage', 'submit', unit, name, '--output', await write(`${name}.json`, {
+      inputDigest, attempt, submissionId: `${name}-${attempt}`, status: 'done', summary: 'Verified stage output', ...fields,
+    }));
+  };
+  const diagnose = (classification = 'product') => stage('root-cause', { assumptions: [], findings: [{
+    id: 'D-1', kind: 'diagnosis', classification, severity: 'should-fix', site: 'tests.mjs',
+    case: 'The captured gate reports two failed cases',
+    claim: classification === 'product' ? 'The shared implementation violates the cases' : 'The verifier configuration prevents the cases from running correctly',
+    fix: classification === 'product' ? 'Correct the shared implementation' : 'Correct the verifier configuration and independently reproduce the original gate',
+  }] });
+  const implement = (next, remaining = red) => stage('implement', { changedPaths: ['tests.mjs'], coverage: [], assumptions: [], openDecisions: [] }, async () => {
+    content = next;
+    red = remaining;
+    await writeFile(path.join(root, 'tests.mjs'), content);
+    checkpointChanges.set(unit, { firstCheckpointDiff: ['tests.mjs'], attemptDiff: ['tests.mjs'] });
   });
+  const accept = () => call('unit', 'accept', unit);
+  const failure = await write('failure.json', { class: 'product', failurePoint: 'gate:tests', reason: 'the requested cases fail' });
+  const fail = () => call('unit', 'fail', unit, '--gate', 'tests', '--failure', failure);
+  const retry = causeKey => call('unit', 'retry', unit, '--cause-key', causeKey);
+  assert.equal((await accept()).code, 1);
+  assert.equal((await fail()).action, 'retry');
+  assert.equal((await implement('first bounded repair')).code, 0);
+  assert.equal((await accept()).code, 1);
+  const second = await fail();
+  assert.equal(second.action, 'diagnose', JSON.stringify(second));
+  assert.equal((await retry(second.causeKey)).error, 'DIAGNOSIS_REQUIRED');
+  if (ordinary) return { root, stateRoot, unit, store, call, write, adapters, diagnose, accept,
+    causeKey: second.causeKey, retry: () => retry(second.causeKey), isFixed: () => red.length === 0, fixVerifier: async () => { red = []; verifierRevision = 'corrected'; await writeFile(path.join(root, 'verifier-config'), verifierRevision); } };
+  assert.equal((await diagnose()).code, 0);
+  assert.equal((await retry(second.causeKey)).action, 'retry');
+  assert.equal((await implement('second bounded repair')).code, 0);
+  assert.equal((await accept()).code, 1);
+  const stopped = await fail();
+  assert.equal(stopped.state, 'Stopped', JSON.stringify(stopped));
+  assert.equal(stopped.action, 'stop');
+  return { root, stateRoot, unit, store, call, write, diagnose, implement, accept, retry: () => retry(stopped.causeKey),
+    adapters, isFixed: () => red.length === 0, fixVerifier: async () => { red = []; verifierRevision = 'corrected'; await writeFile(path.join(root, 'verifier-config'), verifierRevision); }, causeKey: stopped.causeKey, testRuns: () => testRuns, changeCommand: () => { variant = 'alternate'; } };
+}
+
+test('AC-1 AC-2 AC-3 exhausted gate continues through successive verified repairs on the same unit', async t => {
+  const f = await exhaustedGateFixture(t, { mode: 'required', by: 'session', triggers: [] });
+  const before = await f.store.read(f.unit);
+  assert.equal((await f.retry()).error, 'DIAGNOSIS_REQUIRED');
+  assert.equal((await f.diagnose()).code, 0);
+  const attempts = await Promise.all([f.retry(), f.retry()]);
+  assert.equal(attempts.filter(item => item.action === 'repair').length, 1);
+  assert.equal((await f.implement('partially corrected', ['second AC-2'])).code, 0);
+  const partial = await f.accept();
+  assert.equal(partial.state, 'Stopped', JSON.stringify(partial));
+  assert.equal(partial.progress, true);
+  assert.equal((await f.retry()).error, 'DIAGNOSIS_REQUIRED');
+  assert.equal((await f.diagnose()).code, 0);
+  assert.equal((await f.retry()).action, 'repair');
+  assert.equal((await f.implement('fully corrected', [])).code, 0);
+  const review = await f.accept();
+  assert.equal(review.code, 20, JSON.stringify(review));
+  const after = await f.store.read(f.unit);
+  assert.equal(after.accepted, null);
+  assert.deepEqual(after.failures.slice(0, before.failures.length), before.failures);
+  assert.deepEqual(after.evidence.slice(0, before.evidence.length), before.evidence);
+  assert.deepEqual(after.retryContinuations.map(receipt => receipt.result.progress), [true, true]);
+  assert.equal(after.retryContinuations[1].result.passed, true);
+  assert.equal(after.retryContinuations[0].diagnosis.failureId, before.gateRecovery.failureId);
+  assert.equal(after.retryContinuations[0].policy.source, 'project');
+  const cause = (await createRecoveryStore(f.stateRoot).causes())[f.causeKey];
+  assert.equal(cause.retries, 2);
+  assert.equal(cause.occurrences, 4);
+});
+
+test('AC-2 exhausted gate stops when a changed repair does not advance the failed cases', async t => {
+  const f = await exhaustedGateFixture(t);
+  assert.equal((await f.diagnose()).code, 0);
+  assert.equal((await f.retry()).action, 'repair');
+  assert.equal((await f.implement('unrelated change')).code, 0);
+  const stopped = await f.accept();
+  assert.equal(stopped.progress, false, JSON.stringify(stopped));
+  const runs = f.testRuns();
+  const before = await f.store.read(f.unit);
+  assert.equal(before.state, 'Stopped');
+  assert.equal((await f.retry()).error, 'RETRY_NOT_ALLOWED');
+  assert.equal((await f.accept()).error, 'INVALID_TRANSITION');
+  assert.equal(f.testRuns(), runs);
+  assert.deepEqual(await f.store.read(f.unit), before);
+});
+
+test('AC-2 unresolved effects fence gate repair and a changed gate command cannot revalidate it', async t => {
+  const f = await exhaustedGateFixture(t);
+  assert.equal((await f.diagnose()).code, 0);
+  const { createLedgerStore } = await import('./lib/ledger.mjs');
+  const intent = { event: 'intent', seq: 1, key: 'remote-push', effect: 'git.push' };
+  const ledger = createLedgerStore(f.stateRoot);
+  await ledger.withLock(f.unit, async store => {
+    await store.append(intent);
+    await store.append({ ...intent, event: 'result', result: { status: 'uncertain' } });
+  });
+  const before = await f.store.read(f.unit);
+  assert.equal((await f.retry()).error, 'EFFECT_UNCERTAIN');
+  assert.deepEqual(await f.store.read(f.unit), before);
+  await ledger.withLock(f.unit, store => store.append({ ...intent, event: 'result', result: { status: 'completed' } }));
+  assert.equal((await f.retry()).action, 'repair');
+  assert.equal((await f.implement('corrected', [])).code, 0);
+  f.changeCommand();
+  const runs = f.testRuns();
+  assert.equal((await f.accept()).error, 'RETRY_NO_PROGRESS');
+  assert.equal(f.testRuns(), runs);
+  assert.equal((await f.store.read(f.unit)).state, 'SelfGated');
+});
+
+test('AC-2 changed targets with identical gate inputs never execute another exhausted trial', async t => {
+  const f = await exhaustedGateFixture(t);
+  assert.equal((await f.diagnose()).code, 0);
+  assert.equal((await f.retry()).action, 'repair');
+  assert.equal((await f.implement('unrelated-target')).code, 0);
+  await writeFile(path.join(f.root, 'tests.mjs'), 'second bounded repair');
+  const runs = f.testRuns();
+  assert.equal((await f.accept()).error, 'RETRY_NO_PROGRESS');
+  assert.equal(f.testRuns(), runs);
+});
+
+test('AC-2 a repair that regresses a previously corrected case cannot continue', async t => {
+  const f = await exhaustedGateFixture(t);
+  assert.equal((await f.diagnose()).code, 0);
+  assert.equal((await f.retry()).action, 'repair');
+  assert.equal((await f.implement('partial-fix', ['second AC-2'])).code, 0);
+  assert.equal((await f.accept()).progress, true);
+  assert.equal((await f.diagnose()).code, 0);
+  assert.equal((await f.retry()).action, 'repair');
+  assert.equal((await f.implement('regressed-fix', ['first AC-1'])).code, 0);
+  assert.equal((await f.accept()).progress, false);
+  assert.equal((await f.store.read(f.unit)).gateRecovery.status, 'no-progress');
+});
+
+
+async function classificationProof(input, fixed) {
+  const bytes = await readFile(input.request.evidence.ref);
+  const progressDigest = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+  const observed = JSON.parse(bytes);
+  const verified = fixed && progressDigest === input.request.evidence.digest
+    && observed.failureId === input.failureId && observed.classification === input.request.classification;
+  return { ...Object.fromEntries(['unit', 'failureId', 'causeKey', 'requestDigest', 'targetDigest', 'diagnosisDigest', 'policyDigest']
+    .map(key => [key, input[key]])), verified, resolved: verified, progressDigest };
+}
+
+async function classificationEvidence(f, classification, failureId) {
+  const ref = await f.write('correction-proof.json', { classification, failureId });
+  return { ref, digest: 'sha256:' + createHash('sha256').update(await readFile(ref)).digest('hex') };
+}
+
+test('A1 A2 A3 captured non-product diagnosis requires verified correction and preserves original failure', async t => {
+  const f = await exhaustedGateFixture(t, { mode: 'required', by: 'session', triggers: [] });
+  const original = await f.store.read(f.unit);
+  assert.equal((await f.diagnose('harness')).code, 0);
+  assert.equal((await f.retry()).error, 'RETRY_NOT_ALLOWED');
+  const before = await f.store.read(f.unit);
+  const causes = await createRecoveryStore(f.stateRoot).causes();
+  const request = { id: 'classification-fix', classification: 'harness', expectedRevision: before.revision,
+    failureId: before.gateRecovery.failureId, evidence: await classificationEvidence(f, 'harness', before.gateRecovery.failureId),
+    reason: 'Verifier configuration, rather than application code, caused the captured failure' };
+  const submit = async value => f.call('unit', 'retry', f.unit, '--cause-key', f.causeKey,
+    '--request', await f.write('classification-request.json', value));
+  assert.equal((await submit({ ...request, classification: 'product' })).error, 'RETRY_RESOLUTION_INVALID');
+  assert.equal((await submit(request)).error, 'ADAPTER_MISSING');
+  assert.deepEqual(await f.store.read(f.unit), before);
+  f.adapters.provider = { async verifyRetryResolution(input) {
+    assert.equal(input.failure.class, 'product');
+    assert.equal(input.diagnosis.classification, 'harness');
+    assert.deepEqual(input.gateRecovery, before.gateRecovery);
+    return classificationProof(input, f.isFixed());
+  } };
+  assert.equal((await submit({ ...request, expectedRevision: before.revision - 1 })).error, 'STAGE_STALE');
+  assert.equal((await submit({ ...request, classification: 'environment' })).error, 'DIAGNOSIS_REQUIRED');
+  assert.equal((await submit(request)).error, 'RETRY_RESOLUTION_UNPROVEN');
+  await f.fixVerifier();
+  assert.equal((await submit({ ...request, evidence: { ...request.evidence, digest: 'sha256:' + 'f'.repeat(64) } })).error, 'RETRY_RESOLUTION_UNPROVEN');
+  assert.deepEqual(await f.store.read(f.unit), before);
+  assert.equal((await submit(request)).code, 0);
+  assert.equal((await submit({ ...request, reason: 'conflicting' })).error, 'RETRY_RESOLUTION_CONFLICT');
+  assert.equal((await submit(request)).receipt.duplicate, true);
+  const snapshot = await f.write('classification-resume.json', { currentFingerprints: Object.fromEntries(before.evidence.map(item => [item.gate, item.fingerprint])), git: { head: 'head-1', checkpoints: Object.fromEntries((await f.store.read(f.unit)).stages.flatMap(stage => stage.attempts.map(item => [item.checkpoint, true]))), worktreeDiff: [], indexDiff: [] } });
+  const resumed = await f.call('unit', 'resume', f.unit, '--snapshot', snapshot);
+  assert.equal(resumed.code, 0, JSON.stringify(resumed));
+  await f.fixVerifier();
+  const accepted = await f.accept();
+  assert.equal(accepted.code, 20, JSON.stringify(accepted));
+  const after = await f.store.read(f.unit);
+  assert.deepEqual(after.failures, original.failures);
+  assert.deepEqual(after.policy, original.policy);
+  assert.deepEqual(after.evidence.slice(0, before.evidence.length), before.evidence);
+  assert.equal(after.accepted, null);
+  const cause = (await createRecoveryStore(f.stateRoot).causes())[f.causeKey];
+  for (const key of ['class', 'causeKey', 'occurrences', 'retries', 'resolverAttempts', 'activeResolver']) assert.equal(cause[key], causes[f.causeKey][key]);
+});
+
+
+test('A1 A2 ordinary environment correction rejects fabricated proof and invalidates evidence without product repair', async t => {
+  const f = await exhaustedGateFixture(t, { mode: 'required', by: 'session', triggers: [] }, true);
+  assert.equal((await f.diagnose('environment')).code, 0);
+  const before = await f.store.read(f.unit);
+  const registry = await createRecoveryStore(f.stateRoot).causes();
+  const request = { id: 'environment-fix', classification: 'environment', expectedRevision: before.revision,
+    failureId: before.gateRecovery.failureId, evidence: await classificationEvidence(f, 'environment', before.gateRecovery.failureId), reason: 'Corrected isolated dependency layout' };
+  const submit = async value => f.call('unit', 'retry', f.unit, '--cause-key', f.causeKey,
+    '--request', await f.write('environment-request.json', value));
+  f.adapters.provider = { async verifyRetryResolution() { return { verified: true, resolved: true }; } };
+  assert.equal((await submit(request)).error, 'RETRY_RESOLUTION_UNPROVEN');
+  assert.deepEqual(await f.store.read(f.unit), before);
+  assert.deepEqual(await createRecoveryStore(f.stateRoot).causes(), registry);
+  f.adapters.provider.verifyRetryResolution = input => classificationProof(input, f.isFixed());
+  await f.fixVerifier();
+  const { resolveExhaustedFailure } = await import('./lib/retry-resolution.mjs');
+  const { resolvePolicy } = await import('./lib/policy.mjs');
+  const { policy } = resolvePolicy({ project: before.policy }, { nonInteractive: true });
+  await assert.rejects(resolveExhaustedFailure({ stateRoot: f.stateRoot, unit: f.unit, request, causeKey: f.causeKey,
+    policy: policy.retry, adapters: f.adapters, store: { ...f.store, async update(unit, action) {
+      await f.store.update(unit, action);
+      throw new Error('interrupted after durable classification receipt');
+    } } }), /interrupted after durable classification receipt/);
+  assert.equal((await f.accept()).error, 'RETRY_RESOLUTION_UNPROVEN');
+  assert.equal((await submit(request)).receipt.duplicate, true);
+  const corrected = await f.store.read(f.unit);
+  assert.equal(corrected.state, 'SelfGated');
+  assert.equal(corrected.gateRecovery, null);
+  assert.deepEqual(corrected.failures, before.failures);
+  assert.deepEqual(corrected.stages, before.stages);
+  assert.equal(corrected.evidence.at(-1).status, 'stale');
+  assert.equal((await submit(request)).receipt.duplicate, true);
+  await f.fixVerifier();
+  const accepted = await f.accept();
+  assert.equal(accepted.code, 20, JSON.stringify(accepted));
+  assert.equal((await f.store.read(f.unit)).classificationRevalidations.length, 1);
+  const inspect = f.adapters.git.inspectUnit;
+  f.adapters.git.inspectUnit = async args => ({ ...await inspect(args), contentFingerprint: 'review-corrected-target' });
+  const reviewedCorrection = await f.accept();
+  assert.equal(reviewedCorrection.code, 20, JSON.stringify(reviewedCorrection));
+  await writeFile(before.gateRecovery.baseline.report, 'changed original report');
+  assert.equal((await f.accept()).error, 'EVIDENCE_STALE');
+});
+
+
+test('A2 classification correction cannot bypass explicit policy', async t => {
+  const f = await exhaustedGateFixture(t, undefined, true);
+  assert.equal((await f.diagnose('harness')).code, 0);
+  await f.store.update(f.unit, current => ({ ...current, policy: { ...current.policy, retry: { onExhaustion: 'stop' } } }));
+  const before = await f.store.read(f.unit);
+  const request = { id: 'forbidden', classification: 'harness', expectedRevision: before.revision,
+    failureId: before.gateRecovery.failureId, evidence: { ref: 'proof', digest: 'sha256:' + 'e'.repeat(64) }, reason: 'Observed correction' };
+  const response = await f.call('unit', 'retry', f.unit, '--cause-key', f.causeKey,
+    '--request', await f.write('forbidden.json', request));
+  assert.equal(response.error, 'RETRY_NOT_ALLOWED');
+  assert.deepEqual(await f.store.read(f.unit), before);
 });

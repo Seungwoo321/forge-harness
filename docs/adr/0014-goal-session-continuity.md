@@ -1,9 +1,5 @@
 # ADR 0014: Goal-bound session continuity
 
-## Status
-
-Accepted. ADR 0016 supersedes this decision's same-session continuation rule at completed unit boundaries. Goal binding, receipt verification, and recipient-free stop requirements remain in force.
-
 ## Context
 
 A unit's acceptance is not proof that the user's overall objective is complete. Session startup must also preserve the chosen execution identity and the immutable goal and handoff context across both supported runtimes.

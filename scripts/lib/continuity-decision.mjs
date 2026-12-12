@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const nonempty = value => typeof value === 'string' && value.trim() && !value.includes('\0');
 const id = value => nonempty(value) && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && value !== '.' && value !== '..';
@@ -34,6 +35,16 @@ export function selectExecutionPolicy(policy, role) {
   return validateExecutionPolicy(selected);
 }
 
+// Empty role maps clear inherited overrides but carry no execution-policy difference.
+export function executionPoliciesEqual(left, right) {
+  const neutral = policy => {
+    selectExecutionPolicy(policy, 'implementation');
+    const { roles, ...base } = policy;
+    return roles && Object.keys(roles).length ? policy : base;
+  };
+  return isDeepStrictEqual(neutral(left), neutral(right));
+}
+
 export function decideContinuity({ goal, unit, successor, goalComplete = false }) {
   validateGoal(goal);
   if (!id(unit)) fail('current unit is invalid');
@@ -56,7 +67,8 @@ export function composeGoalPrompt({ goal, policy, handoff }) {
     `Completion criteria: ${goal.criteria.join('; ')}`,
     `Remaining units: ${goal.remaining.join(', ') || '(none)'}`,
     `Execution policy: ${policy.runtime}, ${policy.provider}, ${policy.account}, ${policy.model}, ${policy.effort}`,
-    `Read ${handoff.path} (${handoff.digest}) and follow its referenced context.`,
+    // Claude receipts are verified from Read tool results; a shell cat leaves the start unverified.
+    `${policy.provider === 'claude' ? 'With the Read tool, read' : 'Read'} ${handoff.path} (${handoff.digest}) and follow its referenced context.`,
     'On unit completion or a blocker, use the session handoff and finish skills; do not declare the overall goal complete while work remains.',
   ].join(' ');
 }

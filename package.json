@@ -5,11 +5,12 @@
   "engines": {
     "node": ">=22"
   },
-  "packageManager": "pnpm@12.7.0",
+  "packageManager": "pnpm@12.15.0",
   "scripts": {
     "test": "node --test 'scripts/**/*.test.mjs'",
     "check": "node scripts/compliance.mjs && node scripts/design-check.mjs",
-    "package": "node scripts/package.mjs"
+    "package": "node scripts/package.mjs",
+    "test:isolated": "node scripts/verify-self-tests.mjs"
   },
-  "version": "0.1.5"
+  "version": "0.1.91"
 }

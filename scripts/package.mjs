@@ -1,12 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createAdapters } from './lib/adapters.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rootFiles = ['LICENSE', 'README.md', 'package.json'];
 const directories = [
-  '.claude-plugin', '.codex-plugin', 'assets', 'docs', 'examples', 'hooks', 'skills',
+  '.agents', '.claude-plugin', '.codex-plugin', 'assets', 'docs', 'examples', 'hooks', 'skills',
   'scripts',
 ];
 const generatedDirectories = new Set([
@@ -24,45 +25,40 @@ function validRelativePath(relative) {
     && relative.split(path.sep).every(part => part && part !== '.' && part !== '..');
 }
 
-async function copyFileEntry(sourceRoot, stagingRoot, relative, inventory) {
-  if (!validRelativePath(relative)) throw new Error(`invalid allowlist path: ${relative}`);
-  const source = path.join(sourceRoot, relative);
-  const metadata = await lstat(source);
-  if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error(`allowlist entry must be a regular file: ${relative}`);
-  const destination = path.join(stagingRoot, relative);
-  await mkdir(path.dirname(destination), { recursive: true });
-  await copyFile(source, destination);
-  const mode = metadata.mode & 0o111 ? '100755' : '100644';
-  await chmod(destination, mode === '100755' ? 0o755 : 0o644);
-  inventory.push({ path: relative.split(path.sep).join('/'), mode, bytes: await readFile(destination) });
+// Use the tracked list as the inventory. Walking the working tree would silently
+// omit deleted tracked files and might copy private files next to the sources.
+function distributionPaths(tracked) {
+  const files = new Set(rootFiles);
+  for (const relative of tracked) {
+    const parts = relative.split('/');
+    if (!directories.includes(parts[0])) continue;
+    if (parts.some(name => generatedDirectories.has(name)) ||
+        generatedFiles.has(parts.at(-1)) || relative.endsWith('.test.mjs')) continue;
+    files.add(relative);
+  }
+  return [...files].sort(comparePaths);
 }
 
-async function copyDirectoryEntry(sourceRoot, stagingRoot, relative, inventory) {
-  if (!validRelativePath(relative)) throw new Error(`invalid allowlist path: ${relative}`);
-  const source = path.join(sourceRoot, relative);
-  const metadata = await lstat(source);
-  if (metadata.isSymbolicLink() || !metadata.isDirectory()) throw new Error(`allowlist entry must be a real directory: ${relative}`);
-  const destination = path.join(stagingRoot, relative);
-  await mkdir(destination, { recursive: true });
-  await walk(source, sourceRoot, stagingRoot, inventory);
-}
-
-async function walk(directory, sourceRoot, stagingRoot, inventory) {
-  const entries = (await readdir(directory, { withFileTypes: true })).sort((left, right) => comparePaths(left.name, right.name));
-  for (const entry of entries) {
-    if (generatedDirectories.has(entry.name) || generatedFiles.has(entry.name) || entry.name.endsWith('.test.mjs')) continue;
-    const source = path.join(directory, entry.name);
-    const relative = path.relative(sourceRoot, source);
-    const metadata = await lstat(source);
-    if (metadata.isSymbolicLink()) throw new Error(`package source contains a symlink: ${relative}`);
-    if (metadata.isDirectory()) {
-      await mkdir(path.join(stagingRoot, relative), { recursive: true });
-      await walk(source, sourceRoot, stagingRoot, inventory);
-    } else if (metadata.isFile()) {
-      await copyFileEntry(sourceRoot, stagingRoot, relative, inventory);
-    } else {
-      throw new Error(`package source contains a special file: ${relative}`);
+async function copyInputs(sourceRoot, stagingRoot, tracked) {
+  const checked = new Set();
+  for (const relative of distributionPaths(tracked)) {
+    const parts = relative.split('/');
+    if (!validRelativePath(parts.join(path.sep))) throw new Error(`invalid package path: ${relative}`);
+    if (!tracked.has(relative)) throw new Error(`untracked package input: ${relative}`);
+    let parent = sourceRoot;
+    for (const part of parts.slice(0, -1)) {
+      parent = path.join(parent, part);
+      if (checked.has(parent)) continue;
+      if (!(await lstat(parent)).isDirectory()) throw new Error(`expected real directory: ${relative}`);
+      checked.add(parent);
     }
+    const source = path.join(sourceRoot, ...parts);
+    const metadata = await lstat(source);
+    if (!metadata.isFile()) throw new Error(`expected regular file: ${relative}`);
+    const destination = path.join(stagingRoot, ...parts);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(source, destination);
+    await chmod(destination, metadata.mode & 0o111 ? 0o755 : 0o644);
   }
 }
 
@@ -79,8 +75,8 @@ async function requirePackagePath(packageRoot, raw, wantsDirectory) {
 async function assertPackageContent(packageRoot) {
   for (const item of directories) await requirePackagePath(packageRoot, item, true);
   for (const item of [
-    '.claude-plugin/plugin.json', '.codex-plugin/plugin.json', 'hooks/hooks.json',
-    'docs/spec.md', 'scripts/unit.mjs', 'scripts/lib/unit-driver.mjs',
+    '.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json', 'hooks/hooks.json',
+    'scripts/codex-hooks.json', 'scripts/continuity-hooks.json', 'docs/spec.md', 'scripts/unit.mjs', 'scripts/lib/unit-driver.mjs',
   ]) await requirePackagePath(packageRoot, item, false);
 }
 
@@ -122,67 +118,65 @@ function packageDigest(entries) {
   return { digest: digest.digest('hex'), totalBytes };
 }
 
-export async function createPackage({ sourceRoot = root, destination }) {
-  const source = path.resolve(sourceRoot);
+export async function createPackage({ sourceRoot = root, destination, tracked }) {
+  if (!(tracked instanceof Set)) throw new Error('tracked package inputs are required');
+  const source = await realpath(sourceRoot);
   const packageMetadata = JSON.parse(await readFile(path.join(source, 'package.json'), 'utf8'));
   if (packageMetadata.name !== 'forge-harness' || typeof packageMetadata.version !== 'string' || !packageMetadata.version.trim()) {
     throw new Error('package metadata requires the Forge name and version');
   }
   const target = path.resolve(destination);
+  if (target === source || directories.some(dir => target.startsWith(path.join(source, dir) + path.sep))) {
+    throw new Error('package output overlaps source inputs');
+  }
   await mkdir(path.dirname(target), { recursive: true });
+  const resolved = path.join(await realpath(path.dirname(target)), path.basename(target));
+  if (resolved === source || source.startsWith(resolved + path.sep)
+      || directories.some(dir => resolved === path.join(source, dir) || resolved.startsWith(path.join(source, dir) + path.sep))) {
+    throw new Error('package output overlaps source inputs');
+  }
   const staging = await mkdtemp(`${target}.staging-`);
-  let backup;
   try {
-    for (const file of rootFiles) await copyFileEntry(source, staging, file, []);
-    const unusedInventory = [];
-    for (const directory of directories) await copyDirectoryEntry(source, staging, directory, unusedInventory);
+    await copyInputs(source, staging, tracked);
     for (const relative of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) {
       const native = JSON.parse(await readFile(path.join(staging, relative), 'utf8'));
       if (native.name !== packageMetadata.name || native.version !== packageMetadata.version) throw new Error(`${relative} must match package.json name and version`);
     }
+    for (const relative of ['.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json']) {
+      const market = JSON.parse(await readFile(path.join(staging, relative), 'utf8'));
+      if (!market.plugins?.some(item => item.name === packageMetadata.name && item.version === packageMetadata.version)) {
+        throw new Error(`${relative} must match package.json name and version`);
+      }
+    }
     await assertPackageContent(staging);
     const entries = await inventoryPackage(staging);
     const { digest, totalBytes } = packageDigest(entries);
-    try {
-      const existing = await lstat(target);
-      if (existing.isSymbolicLink() || !existing.isDirectory()) throw new Error('existing package destination must be a real directory');
-      const existingManifest = JSON.parse(await readFile(path.join(target, 'package.json'), 'utf8'));
-      if (existingManifest.name !== packageMetadata.name || existingManifest.version !== packageMetadata.version) {
-        throw new Error('existing package destination has a different plugin identity or version');
-      }
-      backup = `${target}.previous-${randomUUID()}`;
-      await rename(target, backup);
-    } catch (error) {
+    const existing = await lstat(target).catch(error => {
       if (error.code !== 'ENOENT') throw error;
-    }
-    try {
-      await rename(staging, target);
-    } catch (error) {
-      if (backup) {
-        try {
-          await rename(backup, target);
-          backup = undefined;
-        } catch (restoreError) {
-          throw new Error(`package replacement failed; the previous package remains at ${backup}: ${restoreError.message}`, { cause: error });
-        }
+      return null;
+    });
+    if (existing) {
+      if (!existing.isDirectory() || packageDigest(await inventoryPackage(target)).digest !== digest) {
+        throw new Error('package destination contains different content; choose a new destination');
       }
-      throw error;
-    }
-    if (backup) {
-      try { await rm(backup, { recursive: true, force: true }); } catch {}
+    } else {
+      await rename(staging, target);
     }
     return { packagePath: target, id: packageMetadata.name, version: packageMetadata.version, digest, fileCount: entries.length, totalBytes };
-  } catch (error) {
+  } finally {
     await rm(staging, { recursive: true, force: true });
-    throw error;
   }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const manifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
-    const destination = path.join(root, '.local', 'distribution', `${manifest.name}-${manifest.version}`);
-    const result = await createPackage({ destination });
+    if (!/^\d+\.\d+\.\d+$/.test(manifest.version)) throw new Error('invalid version');
+    const listed = await createAdapters().command('git', ['ls-files', '-z'], {cwd:root});
+    if (listed.exitCode !== 0) throw new Error('cannot identify tracked plugin files');
+    const tracked = new Set(listed.stdout.split('\0').filter(Boolean));
+    const destination = path.join(root, '.local', 'tmp', 'forge-harness-' + manifest.version);
+    const result = await createPackage({ destination, tracked });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {
     process.stderr.write(`${error.message}\n`);

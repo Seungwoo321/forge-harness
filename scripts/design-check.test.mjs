@@ -46,3 +46,9 @@ test('passing structural report binds exact source bytes but makes no broad acce
   assert.equal(second.ok, true);
   assert.notEqual(first.documents[0].digest, second.documents[0].digest);
 });
+
+test('empty conformance and references outside the project cannot pass', async t => {
+  const root = await fixture(t, { 'docs/spec.md': '[outside](../../outside.md#title)' });
+  const result = await checkDesign(root);
+  assert.deepEqual(result.findings.map(row => row.rule), ['empty-conformance-table', 'outside-project']);
+});

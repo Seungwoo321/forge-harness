@@ -6,7 +6,6 @@ const levels = ['E0', 'E1', 'E2', 'E3', 'E4'];
 const deliveryRank = { none: 0, commit: 1, push: 2, pr: 3, merge: 4 };
 
 const effects = {
-  'file.read': ['E0', ['id', 'path', 'digest']],
   'git.commit': ['E2', ['repo', 'branch', 'tree', 'parent'], 'commit'],
   'git.integrate': ['E2', ['repo', 'branch', 'head', 'remoteHead'], 'push'],
   'dependency.install': ['E2', ['repo', 'lockDigest', 'toolVersion']],
@@ -22,6 +21,7 @@ const effects = {
   'session.start': ['E3', ['unit', 'role', 'attempt']],
   'session.deliver': ['E3', ['session', 'incarnation', 'resultDigest']],
   'session.close': ['E3', ['session', 'incarnation']],
+  'session.wake': ['E3', ['watchId','stateRoot','goalId','custodyDigest','conditionDigest','run']],
   'data.delete': ['E4', ['resource', 'selectionDigest']],
 };
 
@@ -77,15 +77,19 @@ function defaultReview(goalClass) {
 export function validatePolicy(policy) {
   const known = new Set([
     'goal.class', 'goal.defaults', 'authority.allow', 'authority.deny', 'retry.maxPerSignature',
-    'retry.maxResolver', 'review.mode', 'review.by', 'review.triggers', 'delivery',
+    'retry.maxResolver', 'retry.onExhaustion', 'review.mode', 'review.by', 'review.triggers', 'delivery',
     'checkpoint.retain', 'checkpoint.exclude', 'escalation.canonReviewAt', 'isolation',
+    'session.runtime', 'session.provider', 'session.account', 'session.model', 'session.effort', 'session.argv', 'session.roles',
   ]);
   for (const dotted of known) {
     const value = get(policy, dotted);
     if (value === undefined) continue;
     if (dotted === 'goal.class' && !classes.has(value)) throw new TypeError(`invalid goal.class: ${value}`);
-    if (dotted.startsWith('retry.') && (!Number.isInteger(value) || value < 1 || value > 5)) {
+    if (['retry.maxPerSignature', 'retry.maxResolver'].includes(dotted) && (!Number.isInteger(value) || value < 1 || value > 5)) {
       throw new TypeError(`${dotted} must be an integer from 1 to 5`);
+    }
+    if (dotted === 'retry.onExhaustion' && !['stop', 'root-cause'].includes(value)) {
+      throw new TypeError('retry.onExhaustion must be stop or root-cause');
     }
     if (dotted === 'delivery' && !(value in deliveryRank)) throw new TypeError(`invalid delivery: ${value}`);
     if (dotted === 'review.mode' && !['none', 'conditional', 'required'].includes(value)) {
@@ -94,6 +98,17 @@ export function validatePolicy(policy) {
     if (dotted === 'review.by' && !['session', 'user'].includes(value)) throw new TypeError(`invalid review.by: ${value}`);
     if (['authority.allow', 'authority.deny', 'review.triggers', 'checkpoint.exclude'].includes(dotted)
       && !Array.isArray(value)) throw new TypeError(`${dotted} must be an array`);
+    if (dotted === 'session.runtime' && !['cmux', 'orca'].includes(value)) throw new TypeError('invalid session.runtime');
+    if (dotted === 'session.provider' && !['codex', 'claude'].includes(value)) throw new TypeError('invalid session.provider');
+    if (['session.account', 'session.model', 'session.effort'].includes(dotted) && (typeof value !== 'string' || !value.trim() || value.includes('\0'))) throw new TypeError(`invalid ${dotted}`);
+    if (dotted === 'session.roles') {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(role => !['implementation','review','diagnosis','resolver'].includes(role))) throw new TypeError('invalid session.roles');
+      for (const overrides of Object.values(value)) {
+        if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides) || Object.hasOwn(overrides,'roles')) throw new TypeError('invalid session role overrides');
+        validatePolicy({session:overrides});
+      }
+    }
+    if (dotted === 'session.argv' && (!Array.isArray(value) || !value.length || value.some(item => typeof item !== 'string' || !item || item.includes('\0')))) throw new TypeError('invalid session.argv');
     if (dotted === 'isolation' && !['worktree', 'shared'].includes(value)) throw new TypeError(`invalid isolation: ${value}`);
     if (['authority.allow', 'authority.deny'].includes(dotted)
       && value.some(item => typeof item !== 'string' || (!effects[item] && !levels.includes(item)))) {
@@ -112,12 +127,12 @@ export function validatePolicy(policy) {
       }
     }
   }
-  const allowedTop = new Set(['goal', 'authority', 'retry', 'review', 'delivery', 'checkpoint', 'escalation', 'isolation']);
+  const allowedTop = new Set(['goal', 'authority', 'retry', 'review', 'delivery', 'checkpoint', 'escalation', 'isolation', 'session']);
   if (!policy || typeof policy !== 'object' || Array.isArray(policy)
     || Object.keys(policy).some(key => !allowedTop.has(key))) throw new TypeError('policy contains unsupported fields');
   const allowedChildren = {
-    goal: new Set(['class', 'defaults']), authority: new Set(['allow', 'deny']), retry: new Set(['maxPerSignature', 'maxResolver']),
-    review: new Set(['mode', 'by', 'triggers']), checkpoint: new Set(['retain', 'exclude']), escalation: new Set(['canonReviewAt']),
+    goal: new Set(['class', 'defaults']), authority: new Set(['allow', 'deny']), retry: new Set(['maxPerSignature', 'maxResolver', 'onExhaustion']),
+    review: new Set(['mode', 'by', 'triggers']), session: new Set(['runtime', 'provider', 'account', 'model', 'effort', 'argv', 'roles']), checkpoint: new Set(['retain', 'exclude']), escalation: new Set(['canonReviewAt']),
   };
   for (const [key, fields] of Object.entries(allowedChildren)) {
     const value = policy[key];
@@ -141,9 +156,10 @@ export function resolvePolicy({ global = {}, workspace = {}, project = {}, unit 
   const resolved = {};
   const policySources = {};
   const fields = [
-    'goal.class', 'authority.allow', 'authority.deny', 'retry.maxPerSignature', 'retry.maxResolver',
+    'goal.class', 'authority.allow', 'authority.deny', 'retry.maxPerSignature', 'retry.maxResolver', 'retry.onExhaustion',
     'review.mode', 'review.by', 'review.triggers', 'delivery', 'checkpoint.retain',
     'checkpoint.exclude', 'escalation.canonReviewAt', 'isolation',
+    'session.runtime', 'session.provider', 'session.account', 'session.model', 'session.effort', 'session.argv', 'session.roles',
   ];
 
   for (const field of fields) {
@@ -214,6 +230,10 @@ export function prepareEffect(effect, args, requested = {}) {
     if (args?.[field] === undefined || args?.[field] === null) throw new TypeError(`missing effect key field: ${field}`);
   }
   const key = Object.fromEntries(definition.keyFields.map(field => [field, args[field]]));
+  if (['session.deliver','session.close'].includes(effect) && args.recoveryEpoch !== undefined) {
+    if (typeof args.recoveryEpoch !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(args.recoveryEpoch)) throw new TypeError('invalid session recovery epoch');
+    key.recoveryEpoch = args.recoveryEpoch;
+  }
   const digest = createHash('sha256').update(JSON.stringify(stable(key))).digest('hex');
   return { class: definition.class, effect, key: `sha256:${digest}`, args };
 }

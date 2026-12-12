@@ -7,13 +7,15 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createUnitStateStore } from './lib/unit-state.mjs';
 import { createLedgerStore } from './lib/ledger.mjs';
+import { createContinuityStore } from './lib/continuity-store.mjs';
+import { createHash } from 'node:crypto';
 
 const cli = fileURLToPath(new URL('./unit.mjs', import.meta.url));
 const runtimeModule = new URL('./lib/session-runtime.mjs', import.meta.url).href;
 const fields = { title: 'Completed work', objective: 'complete work', acceptance: 'AC-1 passes', tracking: 'none', decision: 'approved successor', changed: 'src/main.mjs', verification: 'tests pass', remainingRisk: 'none', nextFirstAction: 'read packet' };
 const packet = ['목표: finish', '수용 기준: AC-1', '작업관리: none', '결정: approved', '변경: src/main.mjs', '검증: tests', '남은 일·위험: none', '다음 단위 첫 행동: read packet'].join('\n');
 
-async function fixture(t, { state = 'Delivered', runtime = null, mode = 'success', separate = false } = {}) {
+async function fixture(t, { state = 'Delivered', runtime = null, mode = 'success', separate = false, managed = false, managedProvider = 'codex', selfClose = false } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'unit-executable-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const cwd = path.join(root, 'product checkout');
@@ -49,11 +51,19 @@ export async function createRuntimeAdapters({cwd,adapters}) {
   const parentCwd = process.env.TEST_PARENT;
   const mode = process.env.TEST_MODE;
   const receipt = input => { const identity={sessionId:'child',incarnationId:'child-incarnation',cwd:input.args.cwd,executable:'worker'}; return {...identity,task:{schema:'harness.task-receipt/1',effectKey:input.key,...identity,promptDigest:taskDigest('native prompt'),threadId:'thread',requestId:'request',turnId:'turn',activityId:'activity',packets:['handoff','result'].filter(name=>input.args[name+'Path']).map(name=>({path:input.args[name+'Path'],digest:input.args[name+'Digest']}))}}};
-  const sessionRunner = process.env.TEST_RUNTIME ? createSessionRunner({runtime:process.env.TEST_RUNTIME,command:adapters.command,pollAttempts:1,
+  const sessionRunner = process.env.TEST_RUNTIME ? createSessionRunner({runtime:process.env.TEST_RUNTIME,command:adapters.command,pollAttempts:1,now:(clock=>()=>clock+=mode==='native-slow-rpc'?2001:0)(0),
     taskTransport:{async identity() { const state=JSON.parse(await readFile(process.env.TEST_NATIVE)); return {threadId:/--session-id' '([^']+)'/.exec(state.command ?? '')?.[1] ?? 'thread'}; }, async observe({prompt,packets}) {return {state:'started',promptDigest:taskDigest(prompt),threadId:'thread',requestId:'request',turnId:'turn',activityId:'activity',packets}}},
     parent:{sessionId:'parent',incarnationId:${JSON.stringify(incarnationId)},cwd:parentCwd},launch:args=>['worker','--unit',args.unit],
     async runtimeRpc(method,params){const result=await adapters.command('orca-rpc',[method,JSON.stringify(params)],{cwd});if(result.exitCode!==0)throw Error('RPC failed');return JSON.parse(result.stdout)}}) : {
     contractVersion:'harness.session-adapter/1',capabilities:['fix-forward','failure-classification-five-way','retry-limit','ops-e0-only','policy-review'],
+    // A foreground finalize runs inside the owner; a bounded-wait finalizer is detached. A blocked detached finalizer
+    // exits before closing, standing in for one that is gone.
+    ...(process.env.TEST_SELF_CLOSE ? {async preflight(input){
+      if(input.effect!=='session.close')return;
+      if(!process.argv.includes('--wait'))throw Object.assign(Error('session close requires a surviving external supervisor'),{code:'SESSION_CLOSE_SELF'});
+      try{await readFile(process.env.TEST_NATIVE+'.block');}catch{return;}
+      await writeFile(process.env.TEST_NATIVE+'.exited','');process.exit(0);
+    }} : {}),
     async observe(input){await trace({event:'observe',...input});const observations=(await readFile(process.env.TEST_TRACE,'utf8')).trim().split('\\n').map(JSON.parse).filter(row=>row.event==='observe').length;return {sessionId:mode==='wrong-parent'||(mode==='late-parent'&&observations>1)?'wrong':'parent',cwd:mode==='wrong-parent-cwd'?cwd:parentCwd,incarnationId:${JSON.stringify(incarnationId)},targetCwd:mode==='wrong-target'?'wrong':input.targetCwd,...(mode==='finalize'?{closable:true,tty:'tty-owner',worker:{incarnationId:'owner-worker',pid:42,executable:'worker',threadId:'owner-thread'}}:{})}},
     async execute(input){await trace({event:'execute',...input});if(mode==='finalize'){if(input.effect==='session.close'){await writeFile(process.env.TEST_NATIVE,JSON.stringify({closed:true}));return {closed:true,sessionId:'parent',incarnationId:${JSON.stringify(incarnationId)}}}return receipt(input)}if(mode==='uncertain')throw Error('lost response');return {sessionId:'child',cwd:mode==='wrong-child'?'wrong':input.args.cwd}},
     async verify(input){await trace({event:'verify',...input});if(mode==='finalize'&&input.effect==='session.close'&&JSON.parse(await readFile(process.env.TEST_NATIVE,'utf8')).closed)return {status:'completed',result:{closed:true,sessionId:'parent',incarnationId:${JSON.stringify(incarnationId)}}};return {status:'unknown'}}
@@ -75,7 +85,7 @@ if(binary==='ps'){
  const child=args.includes('202')||args.includes('203')||args.includes('ttys2');const mode=process.env.TEST_MODE;
  if(args.includes('pid=,pgid=,tpgid=,comm=')){
   if(child){s.scans=(s.scans??0)+1;writeFileSync(process.env.TEST_NATIVE,JSON.stringify(s))}
-  let rows=child?('202 202 202 '+'worker'+'\\n'):'101 101 101 worker\\n';
+  let rows=child?('202 202 202 '+(process.env.TEST_MANAGED?process.env.TEST_PROVIDER:'worker')+'\\n'):'101 101 101 worker\\n';
   if(child&&mode.startsWith('wrapped')){
    rows='202 202 202 /usr/bin/login\\n203 202 202 /bin/worker\\n';
    if(mode==='wrapped-mismatch')rows=rows.replace('/bin/worker','/bin/shell');
@@ -88,7 +98,7 @@ if(binary==='ps'){
  }else if(args.includes('lstart=')){
   if(child){s.starts=(s.starts??0)+1;writeFileSync(process.env.TEST_NATIVE,JSON.stringify(s))}
   process.stdout.write(child&&mode==='wrapped-reused'&&s.starts>1?'CHANGED\\n':'START\\n');
- }else process.stdout.write(args.includes('tty=,pgid=,comm=')?(child?('ttys2 202 '+'worker'+'\\n'):'ttys1 101 worker\\n'):'worker\\n');
+ }else process.stdout.write(args.includes('tty=,pgid=,comm=')?(child?('ttys2 202 '+(process.env.TEST_MANAGED?process.env.TEST_PROVIDER:'worker')+'\\n'):'ttys1 101 worker\\n'):'worker\\n');
 }
 else if(binary==='lsof'){
  const child=args.includes('202')||args.includes('203');const mode=process.env.TEST_MODE;
@@ -99,7 +109,7 @@ else if(binary==='lsof'){
 else if(binary==='orca-rpc'){
  const params=JSON.parse(args[1]);const child=params.terminal==='child';
  s.epoch=(s.epoch??0)+1;writeFileSync(process.env.TEST_NATIVE,JSON.stringify(s));
- const evidence={authorityGeneration:'generation-1',observationEpoch:s.epoch,capturedAgeMs:0,ptyId:params.terminal,ptyIncarnationId:params.expectedIncarnationId,verdict:'live',processName:'worker',fence:{platform:'posix',shellPid:1,shellStartTime:'START',tty:child?'ttys2':'ttys1',foregroundPgid:child?202:101,process:{pid:child?202:101,startTime:'START'}}};
+ const evidence={authorityGeneration:'generation-1',observationEpoch:s.epoch,capturedAgeMs:0,ptyId:params.terminal,ptyIncarnationId:params.expectedIncarnationId,verdict:'live',processName:child&&process.env.TEST_MANAGED?process.env.TEST_PROVIDER:'worker',fence:{platform:'posix',shellPid:1,shellStartTime:'START',tty:child?'ttys2':'ttys1',foregroundPgid:child?202:101,process:{pid:child?202:101,startTime:'START'}}};
  if(process.env.TEST_MODE==='native-no-process')evidence.verdict='unknown';
  if(process.env.TEST_MODE==='native-stale')evidence.capturedAgeMs=2001;
  if(child&&process.env.TEST_MODE==='native-process-changed'){s.inspections=(s.inspections??0)+1;writeFileSync(process.env.TEST_NATIVE,JSON.stringify(s));if(s.inspections>1)evidence.fence.process.startTime='CHANGED'}
@@ -117,7 +127,7 @@ else if(binary==='cmux'){
  }
 } else {
  const terminal=id=>({handle:id,incarnationId:id+'-incarnation',worktreePath:id==='parent'?'/registered/coordinator-root':process.env.TEST_PRODUCT,connected:true,writable:true,orphaned:id==='child'&&process.env.TEST_MODE==='native-orphan',title:['native-title-changed','native-orphan'].includes(process.env.TEST_MODE)?'renamed':s.title,worktreeId:'worktree',executionHostId:'local'});
- if(args.includes('create')){s.child=true;s.title=args[args.indexOf('--title')+1];s.command=args[args.indexOf('--command')+1];writeFileSync(process.env.TEST_NATIVE,JSON.stringify(s));output({ok:true,result:{terminal:terminal('child')}})}
+ if(args.includes('create')){s.child=true;s.title=args[args.indexOf('--title')+1];s.command=args[args.indexOf('--command')+1];writeFileSync(process.env.TEST_NATIVE,JSON.stringify(s));const {worktreePath,...acknowledged}=terminal('child');if(process.env.TEST_MODE==='native-ack-worktree-mismatch')acknowledged.worktreeId='other';if(process.env.TEST_MODE==='native-ack-incarnation-mismatch')acknowledged.incarnationId='other';output({ok:true,result:{terminal:acknowledged}})}
  else if(args.includes('list'))output({ok:true,result:{terminals:child?[terminal('child')]:[]}});
  else output({ok:true,result:{terminal:terminal(args[args.indexOf('--terminal')+1])}});
 }
@@ -130,7 +140,7 @@ else if(binary==='cmux'){
   }
   const run = command => {
     const process = spawnSync(globalThis.process.execPath, [cli, 'unit', command, 'unit-a', '--adapters', providers, '--state-root', stateRoot, '--project-root', cwd, ...(command === 'finish' ? ['--request', request] : [])], {
-      cwd, encoding: 'utf8', env: { ...globalThis.process.env, PATH: `${bin}${path.delimiter}${globalThis.process.env.PATH}`, ORCA_TERMINAL_HANDLE: 'parent', TEST_TRACE: trace, TEST_NATIVE: nativeState, TEST_RUNTIME: runtime ?? '', TEST_MODE: mode, TEST_PARENT: parentCwd, TEST_PRODUCT: cwd },
+      cwd, encoding: 'utf8', env: { ...globalThis.process.env, PATH: `${bin}${path.delimiter}${globalThis.process.env.PATH}`, ORCA_TERMINAL_HANDLE: 'parent', TEST_TRACE: trace, TEST_NATIVE: nativeState, TEST_RUNTIME: runtime ?? '', TEST_MODE: mode, TEST_PARENT: parentCwd, TEST_PRODUCT: cwd, TEST_MANAGED: managed ? '1' : '', TEST_PROVIDER: managedProvider, TEST_SELF_CLOSE: selfClose ? '1' : '' },
     });
     const line = process.stdout.trim().split('\n').at(-1);
     assert.match(line ?? '', /^RESULT /, process.stderr);
@@ -175,7 +185,7 @@ test('wrong worker cwd preserves unresolved intent and cannot close or relaunch'
   assert.equal(f.run('finish').code, 3);
   assert.equal(f.run('finish').code, 3);
   assert.equal((await f.rows()).filter(row => row.event === 'execute').length, 1);
-  assert.deepEqual((await f.ledger()).map(row => row.event), ['intent', 'verification']);
+  assert.deepEqual((await f.ledger()).map(row => row.event), ['intent', 'execution-error', 'verification']);
   assert.equal((await f.store.read('unit-a')).state, 'Delivered');
 });
 
@@ -190,7 +200,7 @@ for (const runtime of ['cmux', 'orca']) {
   test(`public executable uses native ${runtime} commands with distinct parent and target cwd`, async t => {
     const f = await fixture(t, { runtime, state: 'Accepted', separate: true });
     const result = f.run('finish');
-    assert.equal(result.code, 0, JSON.stringify(result));
+    assert.equal(result.code, 3, JSON.stringify(result));
     const rows = await f.rows();
     const started = rows.find(row => row.binary === runtime && row.args.includes(runtime === 'cmux' ? 'new-workspace' : 'create'));
     assert.equal(started.cwd, f.cwd);
@@ -199,7 +209,7 @@ for (const runtime of ['cmux', 'orca']) {
     assert.deepEqual(rows.filter(row => row.event === 'inspect').map(row => row.state).slice(0, 2), ['Accepted', 'Delivering']);
     const record = await f.store.read('unit-a');
     assert.deepEqual(record.deliveryResult, { level: 'none', head: 'head-1', mergeHead: null, effectRefs: [] });
-    assert.equal(record.state, 'Closed');
+    assert.equal(record.state, 'Delivered');
     assert.equal(result.sessionId, 'child');
   });
   test(`native ${runtime} rejects observed wrong worker cwd without relaunch`, async t => {
@@ -208,15 +218,15 @@ for (const runtime of ['cmux', 'orca']) {
     assert.equal(f.run('finish').code, 3);
     const launches = (await f.rows()).filter(row => row.binary === runtime && row.args.includes(runtime === 'cmux' ? 'new-workspace' : 'create'));
     assert.equal(launches.length, 1);
-    assert.deepEqual((await f.ledger()).map(row => row.event), ['intent', 'verification']);
+    assert.deepEqual((await f.ledger()).map(row => row.event), ['intent', 'execution-error', 'verification']);
     assert.equal((await f.store.read('unit-a')).state, 'Delivered');
   });
 }
 
 test('native terminal launch accepts a plain acknowledgment and observes the worker inside a wrapper group', async t => {
   const f = await fixture(t, { runtime: 'cmux', mode: 'wrapped', separate: true });
-  assert.equal(f.run('finish').code, 0);
-  assert.equal((await f.store.read('unit-a')).state, 'Closed');
+  assert.equal(f.run('finish').code, 3);
+  assert.equal((await f.store.read('unit-a')).state, 'Delivered');
   const rows = await f.rows();
   assert.ok(rows.some(row => row.binary === 'lsof' && row.args.includes('203')));
   assert.ok(!rows.some(row => row.binary === 'lsof' && row.args.includes('202')));
@@ -227,12 +237,12 @@ test('native terminal reconciles an existing wrapped worker after a lost launch 
   assert.equal(f.run('finish').code, 3);
   const before = await f.ledger();
   assert.equal((await f.store.read('unit-a')).state, 'Delivered');
-  assert.equal(f.run('finish').code, 0);
+  assert.equal(f.run('finish').code, 3);
   const after = await f.ledger();
   assert.deepEqual(after[0], before[0]);
   assert.equal(after.filter(row => row.event === 'intent').length, 1);
   assert.equal((await f.rows()).filter(row => row.binary === 'cmux' && row.args.includes('new-workspace')).length, 1);
-  assert.equal((await f.store.read('unit-a')).state, 'Closed');
+  assert.equal((await f.store.read('unit-a')).state, 'Delivered');
 });
 
 for (const mode of ['wrapped-mismatch', 'wrapped-background', 'wrapped-ambiguous', 'wrapped-late-ambiguous',
@@ -283,11 +293,12 @@ test('public executable progress exposes exact same-record kind canon and accept
   const f = await fixture(t);
   await f.store.update('unit-a', record => ({ ...record, kind: 'design',
     canon: [{ path: 'docs/criteria.md', snapshot: { approved: ['criterion-a', 'criterion-b'] } }],
-    acceptance: [{ id: 'AC-1', text: 'Retain the approved criterion.', status: 'open' }, { id: 'AC-2', text: 'Preserve the excluded criterion.', status: 'dropped' }],
+    acceptance: [{ id: 'AC-1', text: 'Retain literal RESULT line after archived output.', status: 'open' }, { id: 'AC-2', text: 'Preserve the excluded criterion.', status: 'dropped' }],
   }));
   const before = await f.store.read('unit-a');
   const result = f.run('progress');
   assert.equal(result.code, 0);
+  assert.equal(result.status, 0);
   assert.equal(result.unit, before.unit);
   assert.equal(result.kind, before.kind);
   assert.deepEqual(result.canon, before.canon);
@@ -341,11 +352,73 @@ test('Orca rejects native process evidence older than its supported admission wi
   assert.equal((await f.ledger()).length, 0);
 });
 
+test('Orca rejects native process evidence received after its supported admission window', async t => {
+  const f = await fixture(t, { runtime: 'orca', mode: 'native-slow-rpc', separate: true });
+  assert.equal(f.run('finish').code, 1);
+  assert.equal((await f.ledger()).length, 0);
+});
+
 test('Orca process incarnation change preserves uncertainty and never relaunches', async t => {
   const f = await fixture(t, { runtime: 'orca', mode: 'native-process-changed', separate: true });
   assert.equal(f.run('finish').code, 3);
   assert.equal(f.run('finish').code, 3);
   assert.equal((await f.rows()).filter(row => row.args?.includes('create')).length, 1);
-  assert.deepEqual((await f.ledger()).map(row => row.event), ['intent', 'verification']);
+  assert.deepEqual((await f.ledger()).map(row => row.event), ['intent', 'execution-error', 'verification']);
   assert.equal((await f.store.read('unit-a')).state, 'Delivered');
 });
+
+
+test('public executable starts a detached finalizer that survives the finish caller exit', async t => {
+  const f = await fixture(t, { mode: 'finalize', separate: true });
+  const output = f.run('finish');
+  assert.equal(output.code, 3);
+  assert.equal(output.finalizePending, true);
+  for (let attempt = 0; attempt < 1500 && (await f.store.read('unit-a')).state !== 'Closed'; attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal((await f.store.read('unit-a')).state, 'Closed');
+  const intents = (await f.ledger()).filter(row => row.event === 'intent');
+  assert.deepEqual(intents.map(row => row.effect), ['session.start', 'session.deliver', 'session.close']);
+  assert.equal(f.run('finalize').code, 0);
+  assert.equal((await f.rows()).filter(row => row.event === 'execute' && row.effect === 'session.close').length, 1);
+});
+
+test('a finalize run inside the owner session hands the close to a detached finalizer', async t => {
+  const f = await fixture(t, { mode: 'finalize', separate: true, selfClose: true });
+  const native = path.join(f.root, 'native.json');
+  await writeFile(`${native}.block`, '');
+  assert.equal(f.run('finish').code, 3);
+  const settle = async ready => { for (let attempt = 0; attempt < 1500 && !(await ready()); attempt += 1) await new Promise(resolve => setTimeout(resolve, 20)); };
+  await settle(() => readFile(`${native}.exited`).then(() => true, () => false));
+  await rm(`${native}.block`);
+  const own = f.run('finalize');
+  assert.equal(own.code, 3); assert.equal(own.externalFinalizerRequired, true);
+  assert.equal((await f.rows()).some(row => row.event === 'execute' && row.effect === 'session.close'), false);
+  await settle(async () => (await f.store.read('unit-a')).state === 'Closed');
+  assert.equal((await f.store.read('unit-a')).state, 'Closed');
+  assert.equal((await f.ledger()).filter(row => row.event === 'intent' && row.effect === 'session.close').length, 1);
+  assert.equal((await f.rows()).filter(row => row.event === 'execute' && row.effect === 'session.close').length, 1);
+});
+
+for (const runtime of ['cmux','orca']) for (const provider of ['codex','claude']) for (const mode of runtime === 'orca' ? ['success','native-title-changed','native-orphan','native-ack-worktree-mismatch','native-ack-incarnation-mismatch'] : ['success']) {
+  test(`managed ${runtime} ${provider} launch preserves pending goal and configured account (${mode})`, async t => {
+    const f = await fixture(t,{runtime,mode,state:'Accepted',separate:true,managed:true,managedProvider:provider});
+    const source = path.join(f.root,'goal.md'); await writeFile(source,'goal');
+    const digest = `sha256:${createHash('sha256').update('goal').digest('hex')}`;
+    const goals = createContinuityStore(f.stateRoot);
+    await goals.create({goal:{id:'g1',objective:'finish',criteria:['tested'],remaining:['unit-a','unit-next'],status:'active'},policy:{runtime,provider,account:'/account',model:'model',effort:'high',argv:[provider]},source:{path:source,digest}});
+    const incarnationId = runtime === 'cmux' ? 'ttys1:101:START' : 'parent-incarnation';
+    await goals.transaction('g1',current=>({...current,revision:current.revision+1,bootstraps:[{unit:'unit-a',sessionId:'parent',incarnationId,cwd:f.parentCwd}]}));
+    await f.store.update('unit-a',current=>({...current,continuityRequired:true,continuity:{goalId:'g1'}}));
+    const outcome = f.run('finish');
+    assert.equal(outcome.code,3,JSON.stringify(outcome));
+    const started = (await f.rows()).find(row=>row.binary===runtime && row.args.includes(runtime==='cmux'?'new-workspace':'create'));
+    assert.ok(started,JSON.stringify(await f.rows()));
+    const command = started.args[started.args.indexOf('--command')+1];
+    assert.ok(command.includes(provider === 'codex' ? "CODEX_HOME='/account'" : "CLAUDE_CONFIG_DIR='/account'")); assert.doesNotMatch(command,/goal snapshot/);
+    const ledger = await f.ledger(); const intent = ledger.find(row=>row.effect==='session.start');
+    assert.ok(intent.args.goalPath); assert.ok(intent.args.goalDigest);
+    if(mode.startsWith('native-ack-'))assert.equal(ledger.some(row=>row.event==='receiver'||row.event==='submission'),false);
+    else if(runtime==='orca')assert.deepEqual(ledger.find(row=>row.event==='receiver'&&row.seq===intent.seq)?.binding,
+      {runtime:'orca',sessionId:'child',incarnationId:'child-incarnation',cwd:f.cwd});
+    assert.equal(ledger.some(row=>row.event==='result' && row.seq===intent.seq),false,JSON.stringify(ledger));
+  });
+}

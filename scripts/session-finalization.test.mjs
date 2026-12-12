@@ -8,164 +8,255 @@ import { createUnitStateStore } from './lib/unit-state.mjs';
 import { createLedgerStore } from './lib/ledger.mjs';
 import { runUnitCli } from './lib/unit-driver.mjs';
 import { taskDigest } from './lib/session-task.mjs';
-import { launchSessionFinalization, sessionFinalizationDigest } from './lib/session-finalization.mjs';
-import { runPublicUnitCli } from './lib/runtime-adapters.mjs';
 
-async function fixture(t, mode = 'return') {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'session-finalize-'));
+async function setup(t, mode = 'success') {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'session-finalization-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const store = createUnitStateStore(root), events = [];
-  const owner = { sessionId: 'owner', incarnationId: 'owner-inc', cwd: root, closable: true,
-    worker: { pid: 42, executable: 'codex', incarnationId: 'worker-inc', threadId: 'owner-thread' } };
-  const recipient = ['complete', 'stopped'].includes(mode) ? null : { sessionId: 'recipient', incarnationId: 'recipient-inc', cwd: root, executable: 'codex' };
-  const resultPath = path.join(root, 'result.md'), content = 'Verified unit result';
-  await writeFile(resultPath, content);
-  await store.create({ schema: 'harness.unit/1', unit: 'u', revision: 0, kind: 'impl', state: mode === 'stopped' ? 'Stopped' : 'Closed',
-    policy: { goal: { class: 'product-prelaunch' }, review: { mode: 'none' }, delivery: 'none' },
-    sessionFinalization: { owner, recipient, mode: recipient ? 'return' : mode, resultPath, resultDigest: taskDigest(content) } });
-  let received = mode !== 'queued', closed = false;
+  const store = createUnitStateStore(root);
+  await store.create({ schema: 'harness.unit/1', unit: 'finished', revision: 0, kind: 'impl', state: 'Delivered',
+    policy: { goal: { class: 'product-prelaunch' }, delivery: 'none' }, accepted: { head: 'head', contentFingerprint: 'content' },
+    acceptance: [], openDecisions: [], tracker: null });
+  const owner = { runtime:'cmux', sessionId: 'owner', incarnationId: 'owner-generation', cwd: root, tty: 'tty-owner', closable: true,
+    worker: { executable: 'worker', incarnationId: 'worker-generation', pid: 42, threadId:'owner-thread' } };
+  const recipient = { sessionId: 'existing-parent', incarnationId: 'recipient-generation', cwd: root, executable: 'worker' };
+  const events = [];
+  let closed = false;
+  let accepted = !['queued', 'prefilled', 'delivery-failed', 'pre-input', 'pre-input-stuck', 'unread', 'unread-stuck'].includes(mode);
+  let deliveryAttempts = 0;
   const receipt = input => ({ ...recipient, task: { schema: 'harness.task-receipt/1', effectKey: input.key,
-    sessionId: recipient.sessionId, incarnationId: mode === 'wrong-receipt' ? 'wrong' : recipient.incarnationId, cwd: root,
-    promptDigest: taskDigest('request'), threadId: 'recipient-thread', requestId: 'request', turnId: 'turn', activityId: 'activity',
-    packets: [{ path: resultPath, digest: taskDigest(content) }] } });
-  const closedResult = () => ({ closed: true, sessionId: owner.sessionId, incarnationId: owner.incarnationId });
+    sessionId: recipient.sessionId, incarnationId: recipient.incarnationId, cwd: root, promptDigest: taskDigest('native request'),
+    threadId: 'thread', requestId: 'request', turnId: 'turn', activityId: 'activity',
+    packets: [{ path: input.args.resultPath, digest: input.args.resultDigest }],
+  } });
   const session = {
+    async observe(input) { events.push('observe'); return input.recipient ? recipient : owner; },
     async execute(input) {
       events.push(input.effect);
+      if (input.effect === 'session.start') throw Error('must return to existing owner');
       if (input.effect === 'session.deliver') {
-        if (!received) throw new Error('queued');
-        return receipt(input);
+        deliveryAttempts += 1;
+        if (mode === 'prefilled' && deliveryAttempts === 2) accepted = true;
+        if (mode === 'pre-input' && deliveryAttempts === 2) accepted = true;
+        if (mode === 'unread' && deliveryAttempts === 2) accepted = true;
+        if (['unread', 'unread-stuck'].includes(mode) && !accepted) throw Object.assign(Error('request was received but its packet read is unproven'), { code: 'SESSION_TASK_UNVERIFIED' });
+        if (['pre-input', 'pre-input-stuck'].includes(mode) && !accepted) throw Object.assign(Error('packet reference does not fit the exact composer viewport'), { code: 'SESSION_OBSERVATION_INVALID' });
+        if (!accepted) throw Error('queued, not yet consumed');
+        const result = receipt(input);
+        if (mode === 'bad-receipt') result.task.incarnationId = 'stale';
+        return result;
       }
-      assert.equal(input.effect, 'session.close');
-      assert.equal(input.args.owner.sessionId, owner.sessionId);
-      if (!recipient) assert.equal(input.args.terminalMode, mode);
+      assert.equal(input.args.owner.sessionId, 'owner');
+      assert.equal(input.args.recipient.sessionId, 'existing-parent');
+      if (mode === 'identity-drift' || mode === 'close-failed') throw Error(mode);
       closed = true;
-      if (mode === 'lost-response') throw new Error('response lost');
-      return closedResult();
+      if (mode === 'lost-close-response') throw Error('caller exited before response');
+      return { closed: true, sessionId: owner.sessionId, incarnationId: owner.incarnationId };
     },
     async verify(input) {
       events.push(`verify:${input.effect}`);
-      if (input.effect === 'session.deliver' && received) return { status: 'completed', result: receipt(input) };
-      if (input.effect === 'session.close' && closed && mode !== 'missing-postcheck') return { status: 'completed', result: closedResult() };
+      if (input.effect === 'session.deliver' && accepted) return { status: 'completed', result: receipt(input) };
+      if (input.effect === 'session.deliver' && ['prefilled', 'delivery-failed'].includes(mode)) return {
+        status: 'not-applied', result: recipient, verify: { nativeRequestAbsent: true, exactPendingComposer: true },
+      };
+      if (input.effect === 'session.deliver' && ['unread', 'unread-stuck'].includes(mode)) return { status: 'not-applied', result: recipient, verify: { unreadDelivery: true } };
+      if (input.effect === 'session.deliver' && ['pre-input', 'pre-input-stuck'].includes(mode)) return {
+        status: 'not-applied', result: recipient, verify: { nativeRequestAbsent: true, preInputFailure: true },
+      };
+      if (input.effect === 'session.close' && closed) return { status: 'completed', result: { closed: true, sessionId: owner.sessionId, incarnationId: owner.incarnationId } };
+      if (input.effect === 'session.close' && mode === 'close-failed') return { status: 'not-applied', result: { closed: false, sessionId: owner.sessionId, incarnationId: owner.incarnationId } };
       return { status: 'unknown' };
     },
   };
-  const adapters = { ...createAdapters(), session };
-  const run = async () => {
-    const output = await runUnitCli(['unit', 'finalize', 'u'], { stateRoot: root, adapters });
+  const adapters = { ...createAdapters(), session, git: { async inspectUnit() { return { head: 'head', contentFingerprint: 'content' }; } } };
+  const request = path.join(root, 'request.json');
+  await writeFile(request, JSON.stringify({ goalComplete: true, parentRuntime: owner, returnTo: recipient,
+    resultFields: { title: 'Completed work', objective: 'repair', acceptance: 'all pass', tracking: 'none', decision: 'return to owner', changed: 'source', verification: 'tests', remainingRisk: 'none', nextFirstAction: 'resume' } }));
+  const run = async (command, extra = []) => {
+    const output = await runUnitCli(['unit', command, 'finished', ...(command === 'finish' ? ['--request', request] : []), ...extra], { stateRoot: root, adapters });
     return JSON.parse(output.slice(output.lastIndexOf('RESULT ') + 7));
   };
-  return { root, store, events, resultPath, run, receive: () => { received = true; },
-    ledger: () => createLedgerStore(root).withLock('u', entries => entries.read()) };
+  return { root, store, events, run, adapters, accept: () => { accepted = true; }, deliveries: () => deliveryAttempts, ledger: () => createLedgerStore(root).withLock('finished', ledger => ledger.read()) };
 }
 
-test('public finalizer delivers the result, confirms exact owner disappearance and is idempotent', async t => {
-  const f = await fixture(t);
-  assert.equal((await f.run()).code, 0);
-  assert.deepEqual(f.events, ['session.deliver', 'session.close', 'verify:session.close']);
-  assert.ok((await f.store.read('u')).sessionFinalization.closeReceipt);
-  assert.equal((await f.run()).code, 0);
-  assert.equal(f.events.filter(event => event === 'session.close').length, 1);
+test('public finish persists existing-parent return; finalizer delivers and closes the exact owner', async t => {
+  const f = await setup(t);
+  assert.equal((await f.run('finish')).finalizePending, true);
+  assert.equal((await f.store.read('finished')).state, 'Delivered');
+  assert.equal((await f.run('close')).code, 3);
+  assert.equal((await f.run('finalize')).code, 0);
+  assert.equal((await f.store.read('finished')).state, 'Closed');
+  assert.deepEqual(f.events.filter(e => !e.startsWith('observe')), ['session.deliver', 'session.close', 'verify:session.close']);
+  assert.equal((await f.run('finalize')).code, 0);
+  assert.equal(f.events.filter(e => e === 'session.close').length, 1);
 });
 
-test('a queued result stays pending and later consumption reconciles without duplicate submission', async t => {
-  const f = await fixture(t, 'queued');
-  assert.equal((await f.run()).code, 3);
-  assert.ok(!f.events.includes('session.close'));
-  const intent = (await f.ledger())[0];
-  f.receive();
-  assert.equal((await f.run()).code, 0);
-  assert.deepEqual((await f.ledger())[0], intent);
-  assert.equal(f.events.filter(event => event === 'session.deliver').length, 1);
+for (const mode of ['bad-receipt', 'queued', 'identity-drift', 'close-failed']) {
+  test(`public finalizer preserves Delivered and durable intent for ${mode}`, async t => {
+    const f = await setup(t, mode);
+    await f.run('finish');
+    assert.equal((await f.run('finalize')).code, 3);
+    assert.equal((await f.store.read('finished')).state, 'Delivered');
+    const ledger = await f.ledger();
+    assert.ok(ledger.some(row => row.event === 'intent'));
+    if (['bad-receipt', 'queued'].includes(mode)) assert.equal(f.events.includes('session.close'), false);
+  });
+}
+
+test('a delivery that failed before any input retries the same intent once the recipient is Ready', async t => {
+  const f = await setup(t, 'pre-input');
+  await f.run('finish');
+  assert.equal((await f.run('finalize')).code, 3);
+  assert.equal(f.deliveries(), 1);
+  assert.ok((await f.ledger()).some(row => row.event === 'execution-error'));
+  assert.equal((await f.run('finalize')).code, 0);
+  assert.equal(f.deliveries(), 2);
+  assert.equal((await f.store.read('finished')).state, 'Closed');
+  assert.equal((await f.ledger()).filter(row => row.event === 'intent' && row.effect === 'session.deliver').length, 1);
 });
 
-for (const mode of ['wrong-receipt', 'missing-postcheck']) test(`finalization does not claim owner closure for ${mode}`, async t => {
-  const f = await fixture(t, mode);
-  assert.equal((await f.run()).code, 3);
-  assert.equal((await f.store.read('u')).sessionFinalization.closeReceipt, undefined);
-  if (mode === 'wrong-receipt') assert.ok(!f.events.includes('session.close'));
+test('repeated pre-input failures stop at the retry budget', async t => {
+  const f = await setup(t, 'pre-input-stuck');
+  await f.run('finish');
+  for (let i = 0; i < 4; i += 1) assert.equal((await f.run('finalize')).code, 3);
+  assert.equal(f.deliveries(), 2);
+  assert.ok((await f.ledger()).some(row => row.event === 'verification' && row.verify?.code === 'SESSION_DELIVERY_RETRY_FAILED'));
+  assert.equal((await f.store.read('finished')).state, 'Delivered');
 });
 
-test('a lost close response is reconciled using the original intent by the surviving finalizer', async t => {
-  const f = await fixture(t, 'lost-response');
-  assert.equal((await f.run()).code, 0);
-  assert.equal(f.events.filter(event => event === 'session.close').length, 1);
-  assert.equal((await f.ledger()).filter(row => row.event === 'intent' && row.effect === 'session.close').length, 1);
+test('an exhausted pre-input delivery budget reopens only under verified user input for the same intent', async t => {
+  const f = await setup(t, 'pre-input-stuck');
+  await f.run('finish');
+  for (let i = 0; i < 3; i += 1) await f.run('finalize');
+  assert.equal(f.deliveries(), 2);
+  assert.equal((await f.run('finalize', ['--retry-delivery'])).error, 'CLI_USAGE');
+  assert.equal((await f.run('finalize', ['--retry-delivery', '--user-input', 'retry-approved'])).error, 'EFFECT_APPROVAL_REQUIRED');
+  assert.equal(f.deliveries(), 2);
+  const checked = [];
+  f.adapters.provider = { verifyUserInput: async input => { checked.push(input); return { ...input, verified: input.userInputRef === 'retry-approved' }; } };
+  assert.equal((await f.run('finalize', ['--retry-delivery', '--user-input', 'retry-approved'])).code, 3);
+  assert.equal(f.deliveries(), 3);
+  const intent = (await f.ledger()).find(row => row.event === 'intent' && row.effect === 'session.deliver');
+  assert.deepEqual(checked.map(({ effect, seq, key, failedAttempts }) => ({ effect, seq, key, failedAttempts })),
+    [{ effect: 'unit.finalize.retry-delivery', seq: intent.seq, key: intent.key, failedAttempts: 2 }]);
+  assert.equal((await f.ledger()).filter(row => row.event === 'delivery-retry-authorization').length, 1);
+  await f.run('finalize'); await f.run('finalize');
+  assert.equal(f.deliveries(), 4);
+  f.accept();
+  assert.equal((await f.run('finalize', ['--retry-delivery', '--user-input', 'retry-approved'])).code, 0);
+  assert.equal((await f.ledger()).filter(row => row.event === 'delivery-retry-authorization').length, 2);
+  assert.equal((await f.store.read('finished')).state, 'Closed');
 });
 
-for (const mode of ['complete', 'stopped']) test(`recipient-free ${mode} closes only the authorized owner without inventing a session`, async t => {
-  const f = await fixture(t, mode);
-  assert.equal((await f.run()).code, 0);
-  assert.deepEqual(f.events, ['session.close', 'verify:session.close']);
-  assert.equal((await f.store.read('u')).state, mode === 'stopped' ? 'Stopped' : 'Closed');
+test('an idle recipient that received the result without reading it gets the same reference again within budget', async t => {
+  const f = await setup(t, 'unread');
+  await f.run('finish');
+  assert.equal((await f.run('finalize')).code, 3);
+  assert.equal((await f.run('finalize')).code, 0);
+  assert.equal(f.deliveries(), 2);
+  assert.equal((await f.store.read('finished')).state, 'Closed');
+  const stuck = await setup(t, 'unread-stuck');
+  await stuck.run('finish');
+  for (let i = 0; i < 4; i += 1) assert.equal((await stuck.run('finalize')).code, 3);
+  assert.equal(stuck.deliveries(), 2);
+  assert.ok((await stuck.ledger()).some(row => row.event === 'verification' && row.verify?.code === 'SESSION_DELIVERY_RETRY_FAILED'));
 });
 
-test('tampered result and unowned worker prevent finalization effects', async t => {
-  const f = await fixture(t);
-  await writeFile(f.resultPath, 'tampered');
-  assert.notEqual((await f.run()).code, 0);
-  assert.deepEqual(f.events, []);
-  const g = await fixture(t);
-  await g.store.update('u', record => ({ ...record, sessionFinalization: { ...record.sessionFinalization,
-    owner: { ...record.sessionFinalization.owner, closable: false } } }));
-  assert.notEqual((await g.run()).code, 0);
-  assert.deepEqual(g.events, []);
+test('queued result retry observes consumption without another submission', async t => {
+  const f = await setup(t, 'queued');
+  await f.run('finish');
+  await f.run('finalize');
+  const original = (await f.ledger())[0];
+  f.accept();
+  assert.equal((await f.run('finalize')).code, 0);
+  assert.deepEqual((await f.ledger())[0], original);
+  assert.equal(f.events.filter(e => e === 'session.deliver').length, 1);
 });
 
-test('public finalize launches one surviving process and records its confirmed result and log', async t => {
-  const f = await fixture(t, 'complete');
-  const module = path.join(f.root, 'runtime.mjs');
-  await writeFile(module, `export function createRuntimeAdapters() { return { sessionRunner: {
-    contractVersion:'harness.session-adapter/1',
-    capabilities:['fix-forward','failure-classification-five-way','retry-limit','ops-e0-only','policy-review'],
-    async observe() {},
-    async execute(input) { await new Promise(resolve=>setTimeout(resolve,200));
-      return {closed:true,sessionId:input.args.session,incarnationId:input.args.incarnation}; },
-    async verify(input) { return {status:'completed',result:{closed:true,sessionId:input.args.session,incarnationId:input.args.incarnation}}; }
-  } }; }`);
-  const argv = ['unit', 'finalize', 'u', '--state-root', f.root, '--project-root', f.root, '--adapters', module];
-  const parse = value => JSON.parse(value.slice(value.lastIndexOf('RESULT ') + 7));
-  const first = parse(await runPublicUnitCli(argv, { cwd: f.root }));
-  assert.equal(first.code, 3);
-  assert.equal(first.finalizer.status, 'running');
-  assert.notEqual(first.finalizer.pid, process.pid);
-  const second = parse(await runPublicUnitCli(argv, { cwd: f.root }));
-  assert.equal(second.finalizer.pid, first.finalizer.pid);
-  assert.equal(second.finalizer.reused, true);
-  let record;
-  for (let index = 0; index < 500; index += 1) {
-    record = await f.store.read('u');
-    if (record.sessionFinalization.launch.status !== 'running') break;
-    await new Promise(resolve => setTimeout(resolve, 10));
+test('surviving retry reconciles a closed caller from its original durable close intent', async t => {
+  const f = await setup(t, 'lost-close-response');
+  await f.run('finish');
+  assert.equal((await f.run('finalize')).code, 0);
+  const original = (await f.ledger()).find(row => row.effect === 'session.close');
+  assert.equal((await f.run('finalize')).code, 0);
+  assert.deepEqual((await f.ledger()).find(row => row.effect === 'session.close'), original);
+  assert.equal(f.events.filter(e => e === 'session.close').length, 1);
+});
+
+test('changed durable result prevents delivery and close', async t => {
+  const f = await setup(t);
+  await f.run('finish');
+  const plan = (await f.store.read('finished')).sessionFinalization;
+  await writeFile(plan.resultPath, (await readFile(plan.resultPath, 'utf8')) + 'changed');
+  assert.notEqual((await f.run('finalize')).code, 0);
+  assert.equal(f.events.includes('session.deliver'), false);
+  assert.equal(f.events.includes('session.close'), false);
+});
+
+test('definitely failed native close retries remain bounded across public finalizer calls', async t => {
+  const f = await setup(t, 'close-failed');
+  await f.run('finish');
+  assert.equal((await f.run('finalize')).code, 3);
+  assert.equal((await f.run('finalize')).code, 3);
+  assert.equal(f.events.filter(event => event === 'session.close').length, 2);
+});
+
+test('exact pending composer resumes on the original delivery intent and retries are bounded', async t => {
+  for (const mode of ['prefilled', 'delivery-failed']) {
+    const f = await setup(t, mode);
+    await f.run('finish');
+    assert.equal((await f.run('finalize')).code, 3);
+    const original = (await f.ledger())[0];
+    assert.equal((await f.run('finalize')).code, mode === 'prefilled' ? 0 : 3);
+    await f.run('finalize');
+    assert.equal(f.events.filter(event => event === 'session.deliver').length, 2);
+    assert.deepEqual((await f.ledger())[0], original);
+    assert.equal((await f.ledger()).filter(row => row.event === 'intent' && row.effect === 'session.deliver').length, 1);
   }
-  assert.equal(record.sessionFinalization.launch.status, 'completed');
-  assert.ok(record.sessionFinalization.closeReceipt);
-  assert.match(await readFile(first.finalizer.logPath, 'utf8'), /exact owner closure are verified/);
-  assert.equal(parse(await runPublicUnitCli(argv, { cwd: f.root })).code, 0);
 });
 
-test('a finalizer launch failure is durable and cannot be reported as closure', async t => {
-  const f = await fixture(t, 'complete');
-  const result = await launchSessionFinalization({ stateRoot: f.root, store: f.store, unit: 'u', cwd: f.root,
-    projectRoot: f.root, adapters: { ...createAdapters(), async launchFinalizer() {
-      throw Object.assign(new Error('spawn unavailable'), { code: 'EACCES' });
-    } } });
-  assert.equal(result.status, 'failed');
-  const plan = (await f.store.read('u')).sessionFinalization;
-  assert.equal(plan.launch.error, 'EACCES');
-  assert.equal(plan.closeReceipt, undefined);
+
+test('return obligation survives a tracker outage and public reconciliation cannot bypass it', async t => {
+  const f = await setup(t);
+  let offline = true;
+  f.adapters.tracker = { async read() { if (offline) throw Error('offline'); return null; }, async project() {} };
+  await f.store.update('finished', record => ({ ...record, tracker: { adapter: 'test', ref: 'ticket', projected: false } }));
+  assert.equal((await f.run('finish')).code, 3);
+  assert.ok((await f.store.read('finished')).sessionFinalization);
+  offline = false;
+  await f.run('reconcile');
+  await f.run('close');
+  assert.equal((await f.store.read('finished')).state, 'Delivered');
+  assert.equal(f.events.includes('session.close'), false);
+  assert.equal((await f.run('finalize')).code, 0);
+  assert.equal((await f.store.read('finished')).state, 'Closed');
 });
 
-test('a stale detached finalizer cannot act on a changed plan or claim another child identity', async t => {
-  const f = await fixture(t, 'complete'), core = createAdapters();
-  const plan = (await f.store.read('u')).sessionFinalization;
-  await f.store.update('u', record => ({ ...record, sessionFinalization: { ...record.sessionFinalization,
-    launch: { token: 'current-child', pid: process.pid, status: 'running', planDigest: sessionFinalizationDigest(plan) } } }));
-  const payload = { unit: 'u', stateRoot: f.root, cwd: f.root, projectRoot: f.root, token: 'old-child', planDigest: sessionFinalizationDigest(plan) };
-  const child = await core.command(process.execPath, [path.resolve('scripts/session-finalizer.mjs'), JSON.stringify(payload)], { cwd: f.root });
-  assert.equal(child.exitCode, 3);
-  assert.match(child.stdout, /SESSION_FINALIZATION_STALE/);
-  const current = (await f.store.read('u')).sessionFinalization;
-  assert.equal(current.closeReceipt, undefined);
-  assert.equal(current.launch.token, 'current-child');
+test('public finish of a completed goal without a return recipient is refused before any effect', async t => {
+  const f = await setup(t);
+  const body = JSON.parse(await readFile(path.join(f.root, 'request.json'), 'utf8'));
+  delete body.returnTo;
+  const request = path.join(f.root, 'no-recipient.json');
+  await writeFile(request, JSON.stringify(body));
+  const output = await runUnitCli(['unit', 'finish', 'finished', '--request', request], { stateRoot: f.root, adapters: f.adapters });
+  const result = JSON.parse(output.slice(output.lastIndexOf('RESULT ') + 7));
+  assert.equal(result.error, 'RETURN_RECIPIENT_REQUIRED', output);
+  assert.equal((await f.store.read('finished')).state, 'Delivered');
+  assert.deepEqual(f.events.filter(e => !e.startsWith('observe')), []);
+});
+
+
+test('finalization cleans only the finished receiver watch after result acceptance and verified closure',async t=>{
+  const {createWatchStore} = await import('./lib/lifecycle-watch.mjs');
+  const {nativeOwner} = await import('./lib/continuity-custody.mjs');
+  const f = await setup(t,'queued'); await f.run('finish');
+  const owner = nativeOwner((await f.store.read('finished')).sessionFinalization.owner);
+  const watches = createWatchStore(f.root,f.adapters);
+  await watches.transaction(async(data,save)=>{data.watches=[
+    {id:'finished-watch',unit:'finished',recipient:owner,status:'active'},
+    {id:'unrelated',unit:'other',recipient:owner,status:'active'},
+  ];await save();});
+  assert.equal((await f.run('finalize')).code,3);
+  assert.equal((await watches.read()).watches[0].status,'active');
+  f.accept(); assert.equal((await f.run('finalize')).code,0);
+  assert.deepEqual((await watches.read()).watches.map(watch=>watch.status),['removed','active']);
 });

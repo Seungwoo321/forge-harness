@@ -23,6 +23,17 @@ async function fixture() {
   };
 }
 
+test('nonblocking ledger inspection rejects a busy writer without releasing or changing its lock', async () => {
+  const f=await fixture();
+  try {
+    await f.store.withLock('review',async ledger=>{
+      await assert.rejects(f.store.withLock('review',()=>assert.fail('busy lock acquired'),{wait:false}),{code:'LEDGER_LOCKED'});
+      await ledger.append({event:'original-writer'});
+    });
+    assert.deepEqual(await f.store.withLock('review',ledger=>ledger.read()),[{event:'original-writer'}]);
+  } finally {await f.cleanup();}
+});
+
 test('authorized effect appends intent before execution and result after', async () => {
   const f = await fixture();
   try {
@@ -97,6 +108,27 @@ test('intent without result is verified and never blindly retried', async () => 
   } finally { await f.cleanup(); }
 });
 
+test('an initial execution error is retained as bounded diagnostics without permitting replay', async () => {
+  const f = await fixture();
+  try {
+    let calls = 0;
+    f.adapter.execute = async () => { calls += 1; throw Object.assign(new Error(`command rejected ${'x'.repeat(3000)}`), { code: 'COMMAND_REJECTED', exitCode: 2 }); };
+    f.adapter.verify = async () => { throw Object.assign(new Error('terminal is missing'), { code: 'SESSION_OBSERVATION_INVALID' }); };
+    const input = { unit: 'UNIT-9', effect: 'git.commit', args: commitArgs, policy: taskPolicy, context: { inScope: true }, store: f.store, adapter: f.adapter };
+    const first = await executeEffect(input);
+    assert.equal(first.status, 'uncertain');
+    assert.equal(first.verification.code, 'COMMAND_REJECTED');
+    assert.equal(first.verification.exitCode, 2);
+    assert.equal(first.verification.message.length, 2000);
+    assert.equal((await executeEffect(input)).status, 'uncertain');
+    assert.equal(calls, 1);
+    const rows = await f.store.withLock('UNIT-9', ledger => ledger.read());
+    assert.deepEqual(rows.map(row => row.event), ['intent', 'execution-error', 'verification']);
+    assert.equal(rows[1].error.code, 'COMMAND_REJECTED');
+    assert.equal(rows[1].error.exitCode, 2);
+  } finally { await f.cleanup(); }
+});
+
 test('registered verifier can reconcile a completed uncertain effect', async () => {
   const f = await fixture();
   try {
@@ -129,6 +161,7 @@ test('uncertain PR reconciliation accepts only the exact open repository branch 
     const rows = await f.store.withLock(input.unit, ledger => ledger.read());
     assert.equal(rows.filter(row => row.event === 'intent').length, 1);
     assert.equal(rows.filter(row => row.event === 'verification').length, 4);
+    assert.equal(rows.filter(row => row.event === 'execution-error').length, 1);
   } finally { await f.cleanup(); }
 });
 
@@ -170,4 +203,36 @@ test('exact-open PR verification replaces a historical PR identity before reuse'
     const rows = await f.store.withLock(input.unit, ledger => ledger.read());
     assert.equal(rows.findLast(row => row.event === 'result').result.pr, 2);
   } finally { await f.cleanup(); }
+});
+
+test('session recovery epoch must match the latest verified ledger checkpoint', async () => {
+  const f=await fixture();
+  try {
+    const {effectArgsDigest}=await import('./lib/approvals.mjs');
+    const policy={goal:{class:'product-prelaunch'},authority:{allow:[],deny:[]},delivery:'none'};
+    let calls=0; f.adapter.execute=async()=>{calls++;return {ok:true};};
+    const input={unit:'u',effect:'session.close',args:{session:'owner',incarnation:'one'},policy,
+      context:{explicitUserInstruction:true,productOwned:true},store:f.store,adapter:f.adapter};
+    await assert.rejects(executeEffect({...input,args:{...input.args,recoveryEpoch:'sha256:'+'1'.repeat(64)}}),{code:'EFFECT_RETIRED'});
+    await f.store.withLock('u',l=>l.append({event:'goal-completion-recovery',requestDigest:'sha256:'+'2'.repeat(64)}));
+    await assert.rejects(executeEffect(input),{code:'EFFECT_RETIRED'});
+    await assert.rejects(executeEffect({...input,args:{...input.args,recoveryEpoch:'sha256:'+'1'.repeat(64)}}),{code:'EFFECT_RETIRED'});
+    const recoveryEpoch=effectArgsDigest({rework:null,recovery:'sha256:'+'2'.repeat(64)});
+    assert.equal((await executeEffect({...input,args:{...input.args,recoveryEpoch}})).status,'completed');
+    assert.equal(calls,1);
+  } finally {await f.cleanup();}
+});
+
+test('completed-goal replay requires a recorded close and never executes a new effect',async()=>{
+  const f=await fixture();
+  try {
+    const policy={goal:{class:'product-prelaunch'},authority:{allow:[],deny:[]},delivery:'none'};
+    let calls=0; f.adapter.execute=async()=>{calls++;return {closed:true};};
+    f.adapter.fence=action=>action({completedOnly:true});
+    const input={unit:'u',effect:'session.close',args:{session:'owner',incarnation:'one'},policy,
+      context:{explicitUserInstruction:true,productOwned:true},store:f.store,adapter:f.adapter};
+    await assert.rejects(executeEffect(input),{code:'EFFECT_UNCERTAIN'});assert.equal(calls,0);
+    delete f.adapter.fence;assert.equal((await executeEffect(input)).status,'completed');
+    f.adapter.fence=action=>action({completedOnly:true});assert.equal((await executeEffect(input)).status,'duplicate');assert.equal(calls,1);
+  } finally {await f.cleanup();}
 });

@@ -84,7 +84,12 @@ export function attributeChanges({ unit, firstCheckpointDiff, attemptDiff, isola
 }
 
 function globRegex(pattern) {
-  const value = normalizeRepoPath(pattern).replace(/\/$/, '');
+  // A plain path (no glob characters) names a file or a directory: it covers itself and everything below it.
+  if (!/[*?]/.test(pattern) && !/[\\/]$/.test(pattern)) {
+    const literal = normalizeRepoPath(pattern).replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
+    return new RegExp(`^${literal}(?:/.*)?$`);
+  }
+  const value = normalizeRepoPath(/[\\/]$/.test(pattern) ? `${pattern}**` : pattern);
   let out = '^';
   for (let i = 0; i < value.length; i += 1) {
     const char = value[i];
@@ -98,7 +103,7 @@ function globRegex(pattern) {
     else if (char === '?') out += '[^/]';
     else out += char.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
   }
-  return new RegExp(`${out}${/[*?]/.test(value) ? '' : '(?:/.*)?'}$`);
+  return new RegExp(`${out}$`);
 }
 
 export function scopeGuard({ changedPaths, scopePaths = [], productPaths, goalClass }) {

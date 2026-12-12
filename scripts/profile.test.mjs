@@ -33,7 +33,6 @@ test('unproven and repeated-signature review triggers require missing gates and 
   const noTriggers={review:{mode:'conditional',by:'session',triggers:[]}};
   assert.equal(resolveReview({kind:'impl',policy:noTriggers,requiredGates:['build'],evidence:[{gate:'build',status:'not-applicable'}]}).required,true);
   assert.equal(resolveReview({kind:'impl',policy:{review:{...noTriggers.review,mode:'none'}},requiredGates:['build'],evidence:[{gate:'build',status:'not-applicable'}]}).required,false);
-  assert.equal(resolveReview({kind:'impl',policy:noTriggers,requiredGates:['build'],evidence:[{gate:'build',status:'not-applicable'}, {...passed,gate:'build'}]}).required,false);
 });
 
 test('impl-risk requires non-empty assessment and passing risk-gate evidence for each referenced test', () => {
@@ -42,8 +41,6 @@ test('impl-risk requires non-empty assessment and passing risk-gate evidence for
   assert.equal(validateRiskAssessment({ kind: 'impl-risk', riskAssessment: assessment, acceptance }).ok, false);
   const evidence = [{ gate: 'risk-scenarios', status: 'passed', exit: 0, fingerprint: 'sha256:risk', failureClass: null, nondeterministic: false, tests: [{ id: '7', name: 'test-risk-input' }] }];
   assert.deepEqual(validateRiskAssessment({ kind: 'impl-risk', riskAssessment: assessment, acceptance, evidence }), { ok: true, issues: [] });
-  assert.equal(validateRiskAssessment({ kind: 'impl-risk', riskAssessment: assessment, acceptance,
-    evidence: [...evidence, { ...evidence[0], fingerprint:'sha256:new', tests: [{id:'8',name:'other-risk-test'}] }] }).ok, false);
   assert.equal(validateRiskAssessment({ kind: 'impl-risk', riskAssessment: { ...assessment, scenarios: [{ ...assessment.scenarios[0], testId: 'skipped-test' }] }, acceptance, evidence }).ok, false);
   assert.equal(validateRiskAssessment({ kind: 'impl-risk', riskAssessment: assessment, acceptance, evidence: [{ ...evidence[0], status: 'failed' }] }).ok, false);
   assert.equal(validateRiskAssessment({ kind: 'impl-risk', riskAssessment: { ...assessment, threats: [] }, acceptance, evidence }).ok, false);

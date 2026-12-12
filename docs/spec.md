@@ -15,70 +15,6 @@
 | 실패 분류, 복구, 중단 정책                 | LLM 모델 품질 개선                     |
 | 증거·상태·원장의 단일 진실                  | 병렬 단위 간 스케줄링 최적화                 |
 
-### 1.1 제품과 사용자
-
-Forge Harness는 개발자가 승인한 전체 목표를 작업 단위로 실행하고, 각 단위의 검증·수용·전달과 세션 소유권까지 이어 주는 개발 작업 하네스다. 같은 종류의 작업에는 같은 단계와 증거 규칙을 적용하고, 목표 전체의 완료 여부는 단위 하나의 종료와 분리해 판정한다.
-
-주요 상호작용은 설치된 Codex 또는 Claude Code의 스킬과 공개 CLI를 통해 이뤄진다. 호스트는 모델 실행, 계정 인증, 네이티브 목표 기능과 훅 신뢰 경계를 소유한다. Forge는 승인된 프로젝트 정본과 사용자 요청을 입력으로 받고, 작업 상태·정책 판정·검증 근거·세션 custody를 관리한다. Git·게이트·작업관리·저장소·세션 런타임의 실제 외부 행위는 명시적으로 구성한 어댑터가 수행한다.
-
-| 참여자 | 책임 |
-|---|---|
-| 프로젝트 사용자·소유자 | 전체 목표와 수용 기준을 승인하고, 정책·권한·범위·외부 결정을 정한다. |
-| 실행 세션 | 승인 범위 안에서 하나 이상의 작업 단위를 수행하고, 자신의 변경을 수용 판정하지 않는다. |
-| 목표 감독기 | 모델 턴 밖에서 승인된 목표의 다음 작업을 결정하고 새 컨텍스트의 인수·착수를 확인할 때까지 목표 실행을 유지한다. |
-| 독립 리뷰어 | 정책이 요구할 때 동일한 검증 대상과 증거를 독립적으로 판단한다. 구현자와 다른 책임·세션이어야 한다. |
-| 호스트와 어댑터 | 모델·인증·목표 및 실행 기능을 제공하고, 선언된 범위 안에서 Git·게이트·추적·세션 효과를 수행한다. |
-
-Forge는 제품 요구를 대신 결정하거나 프로젝트 정본을 대체하지 않는다. 자체 이슈 추적 서비스, 모델 호스팅, 별도 관리 애플리케이션 또는 특정 저장 기술은 제품 요구가 아니다. 플러그인 설치와 호스트 선택은 작업 권한이나 외부 효과 승인을 부여하지 않는다.
-
-### 1.2 완료된 제품 사용 흐름
-
-```mermaid
-flowchart TD
-    INSTALL[호스트에 Forge 설치·신뢰 확인] --> CONFIG[프로젝트 정책과 필요한 어댑터 구성]
-    CONFIG --> GOAL[사용자가 전체 목표·완료 기준·권한을 승인]
-    GOAL --> NATIVE[호스트의 네이티브 목표와 실행 세션 확인]
-    NATIVE --> SCOPE[작업 단위 범위·수용 기준 고정]
-    SCOPE --> IMPLEMENT[구현·실패 진단·복구]
-    IMPLEMENT --> GATES[필수 게이트 실행과 AC 증거 결속]
-    GATES --> REVIEW{정책이 독립 리뷰를 요구하는가?}
-    REVIEW -->|예| INREVIEW[독립 리뷰: ship 또는 fix]
-    REVIEW -->|아니오| ACCEPT[동일 대상의 증거로 수용]
-    INREVIEW -->|ship| ACCEPT
-    INREVIEW -->|fix| IMPLEMENT
-    ACCEPT --> DELIVERY[정책이 허용한 전달 수행·확인]
-    DELIVERY --> RESULT[단위 결과·증거·남은 목표 기록]
-    RESULT --> NEXT{승인 작업이 남아 있는가?}
-    NEXT -->|예| HANDOFF[목표 감독기가 새 컨텍스트 기동]
-    HANDOFF -->|목표·패킷 수신·착수 확인| SCOPE
-    HANDOFF -->|실패·불확실| RECOVER[같은 인계 intent 재관찰·복구]
-    RECOVER --> HANDOFF
-    NEXT -->|아니오, 목표 완료| COMPLETE[전체 목표 완료를 근거와 함께 기록]
-    NEXT -->|아니오, 차단·중지| STOP[차단 이유·재개 조건을 기록하고 사용자에게 보고]
-```
-
-| 사용자 여정 | 시작 조건 | 완료 결과 |
-|---|---|---|
-| 설치와 준비 | 지원 호스트에 플러그인을 설치하고 필요한 신뢰·정책·어댑터를 구성한다. | 사용할 수 있는 기능과 빠진 필수 기능을 확인한다. 구성 실패나 미신뢰 훅을 활성 상태로 가장하지 않는다. |
-| 목표 시작·재개 | 사용자가 목표·완료 기준·정책·승인 범위를 제시한다. | 목표가 호스트의 네이티브 기능에 설정되고, 실제 세션·목표·작업 착수가 확인된 뒤 단위를 진행한다. 이전 실행이 있으면 기록된 사실과 불확실한 효과부터 복구한다. |
-| 단위 실행 | 활성 목표에 연결된 요청과 승인된 코드 범위가 있다. | scope가 단위 수용 기준과 허용 경로를 고정하고, 구현·게이트·필요한 독립 리뷰·수용·전달이 추적된다. |
-| 단위 간 계속 | 전체 목표에 승인된 작업이 남아 있다. | 목표 감독기가 새 실행 컨텍스트를 기동한다. 정확한 목표·인계 패킷 수신·실제 착수를 확인한 뒤에만 이전 컨텍스트가 단위 종료·인계 완료를 출력한다. |
-| 책임 이전 | 범위·권한·소유자·독립 리뷰 책임이 실제로 바뀐다. | 해당 책임에 맞는 다음 세션이 동일 목표와 불변 인계를 읽고 실제 작업을 시작한 것을 확인한 뒤 custody를 이전한다. |
-| 완료·차단·중지 | 전체 기준이 모두 충족됐거나, 사용자·외부 결정 또는 해결 불가 요인이 남았다. | 완료에는 전체 기준의 근거와 남은 작업 부재가 필요하다. 수신자가 없는 차단·중지는 원인과 재개 조건을 기록하며 가짜 successor를 만들지 않는다. |
-
-### 1.3 제품 경계와 책임
-
-| 관심사 | Forge가 보장하는 것 | 외부 소유자 |
-|---|---|---|
-| 목표와 수용 | 승인된 전체 목표, 완료 기준, 단위별 범위·진척과 근거의 추적 | 사용자가 목표와 제품 의미를 승인 |
-| 절차와 상태 | 프로필, 정책, 상태 전이, 재개 판정, 실패 분류, 멱등 원장 | 없음. 이 결정은 Forge 제어면에 있음 |
-| 모델 판단 | scope·구현·진단·리뷰 산출물을 스키마 계약으로 제한하고 자기 수용을 금지 | 선택한 호스트와 그 모델 |
-| 검증 | 구성된 게이트의 입력·실행 결과·fingerprint·AC 커버리지 보존 | 게이트 제공자는 원 verdict를 생성 |
-| 전달·작업관리·세션 | 요청된 외부 행위의 권한·대상·효과 확인과 재개 | 명시적으로 등록된 Git·repository·tracker·session adapter |
-| 인증·신뢰 | 필요한 capability 부재·미신뢰·불확실 상태를 차단 또는 미검증으로 표시 | 호스트·사용자·외부 서비스 |
-
-호스트가 목표·세션 상태를 읽거나 설정하는 지원 계약을 제공하지 않으면 Forge는 해당 관리 흐름을 완료했다고 보고하지 않는다. 선택적 어댑터가 없어도 그 어댑터를 사용하지 않는 기능은 사용할 수 있다. 특정 외부 관리 애플리케이션을 경유하거나 특정 데이터베이스를 설치해야 하는 경로는 없다.
-
 ## 2. 설계 원칙
 
 | # | 원칙 | 의미 |
@@ -92,7 +28,7 @@ flowchart TD
 | P7 | 실패는 분류하고 서명한다 | 제품·하네스·환경·사용자 영역·불명으로 나누고 원인 서명으로 중복과 상한을 센다. 하네스·환경 실패를 제품 진척으로 기록하지 않는다. |
 | P8 | 승인 경계는 정책이 정한다 | 허용 범위는 작업 종류(`kind`)가 아니라 **최종 목표의 유형(`goal.class`)** 과 정책 값이 정한다. 하네스는 위임된 범위 안에서 끝까지 진행하고, 사용자만 정할 수 있는 것에서만 멈춘다. |
 | P9 | 범위는 정본이 정한다 | 수용 기준은 착수 때 고정한다. 진척은 그 목록 대비로만 보고한다. |
-| P10 | 방향이 정해지면 추론으로 결정한다 | 승인된 정본과 수용 기준이 제품 의미를 정한다. 기존 코드 규약은 정본이 열어 둔 기술 선택에만 적용하며, 정본과 충돌하면 정본을 따른다. 선택지가 하나로 좁혀지면 묻지 않고 진행하고 근거를 기록한다(§8.10). |
+| P10 | 방향이 정해지면 추론으로 결정한다 | 정본의 방향, 수용 기준, 기존 코드 규약으로 선택지가 하나로 좁혀지면 묻지 않고 진행하고 근거를 기록한다. 사용자에게 알리는 것은 추론할 수 없는 실제 이슈뿐이다(§8.10). |
 
 ## 3. 구성 요소
 
@@ -108,7 +44,6 @@ flowchart TB
         CKPT["Checkpoint<br/>작업트리 불변 ref"]
         LED["Effect Ledger"]
         UREC["Unit Record<br/>(상태 단일 진실)"]
-        GS["Goal Supervisor<br/>모델 턴 밖 지속 실행 · 후속 기동"]
     end
 
     subgraph EVID["증거면 (결정적)"]
@@ -133,11 +68,6 @@ flowchart TB
     end
 
     USER --> UR
-    USER --> GS
-    GS --> UR
-    GS -->|다음 승인 작업 · handoff packet| WORK
-    WORK -->|완료 · 실제 착수 증거| GS
-    GS -->|목표 종료 결과만 반환| USER
     S6 -- "PolicyDraft" --> POL
     UR --> PSEL
     UR --> POL
@@ -170,7 +100,7 @@ flowchart TB
 stateDiagram-v2
     [*] --> Scoped: 범위 확정
     [*] --> InReview: review kind
-    Scoped --> Closed: ops 관찰 근거·종료 조건 확인
+    Scoped --> Closed: ops 읽기 완료
     Scoped --> Implementing: 투영 요청 기록
     Implementing --> SelfGated: 구현 완료
     SelfGated --> Implementing: 제품 실패 수정
@@ -178,7 +108,7 @@ stateDiagram-v2
     SelfGated --> Accepted: 게이트·AC 통과 및 리뷰 불필요
     InReview --> Implementing: fix
     InReview --> Accepted: ship
-    InReview --> Closed: review 반영 근거·종료 조건 확인
+    InReview --> Closed: review 자신의 종료
     Accepted --> SelfGated: 검증 대상 변경
     Accepted --> Delivering: delivery 시작
     Delivering --> Implementing: 충돌·훅 수정
@@ -186,7 +116,7 @@ stateDiagram-v2
     Delivering --> Delivered: delivery 완료
     Delivered --> SelfGated: 검증 대상 변경
     Delivered --> Implementing: 보류 결정 도착
-    Delivered --> Closed: 보류 없음·최종 투영·검증된 인계 또는 전체 목표 완료 기준 충족
+    Delivered --> Closed: 보류 없음·최종 투영·인계 기록
     state "모든 활동 상태 (공통 전이 규칙)" as Active
     Active --> Blocked: 하네스·환경 장애
     Blocked --> Active: blockedFrom 복귀
@@ -206,24 +136,22 @@ stateDiagram-v2
 | InReview | 검증 완료, 정책이 리뷰 요구 | 독립 review · findings·verdict·reviewedHead | ship 또는 fix |
 | Accepted | 게이트·AC 충족, 필요시 ship, 검증 대상 고정 | 제어면 · accepted | Delivering |
 | Delivering | 수용된 내용으로 정책 delivery 실행 | 제어면 · Effect Ledger | 해당 수준 완료 시 Delivered |
-| Delivered | delivery 완료 (none도 성공한 무부작용 실행) | 제어면 · deliveryResult | 보류 없음·선택 tracker 최종 반영·결과 기록과 함께 후속 컨텍스트 인수·착수 또는 전체 목표 완료 기준을 확인한 뒤 Closed |
-| Closed | 보류 없음, 선택 tracker 최종 반영, 불변 결과 기록. 인계가 있으면 정확한 수신·착수, 인계가 없으면 전체 목표 완료 기준 확인 | 제어면 · 종료 결과 | 없음 |
-| Blocked | 기술 장애로 해당 작업 진행 불가 | Failure Record · blockedFrom | 목표 감독기가 복구 조건을 확인하고 원 작업 재개 |
+| Delivered | delivery 완료 (none도 성공한 무부작용 실행) | 제어면 · deliveryResult | 보류 해소·최종 투영·인계 기록 후 Closed |
+| Closed | 보류 없음, 선택 tracker 최종 반영, 결과·인계 기록 | 제어면 · 종료 결과 | 없음 |
+| Blocked | 기술 장애로 해당 작업 진행 불가 | Failure Record · blockedFrom | 복구 후 같은 세션에서 원 상태 복귀 |
 | Stopped | 상한·필수 행위 차단·일시중지, 또는 Scoped·Implementing에서 보류 작업만 남음 | stoppedFrom · 객관 재개 조건 | 조건 충족 후 원 상태 복귀 |
 
 규칙:
 1. 전이·수용·복귀 필드는 제어면만 쓴다. stage 이름과 상태 이름은 구분한다(§7.3).
-2. `head`는 **단위 브랜치의 tip SHA**다. accepted는 head와 검증 대상 내용 fingerprint를 고정한다. 수용 후 내용·단위 head가 바뀌면 SelfGated부터 재수용한다. 단, 제어면의 전달 commit이 검증 내용과 동일한 트리임을 확인한 경우 §8.6의 SHA 결속으로 수용을 유지한다. target 브랜치의 merge SHA는 deliveryResult.mergeHead에 기록하며 그 자체로 단위 head 변경이 아니다. §7.2에 따라 수용·전달 결과를 봉인하고 후속 작업을 기동한 뒤에는 후속 작업의 현재 checkout을 이전 단위의 검증 대상으로 대체하지 않는다. 이전 단위의 종료는 정확한 봉인·수신에 결속하며 전체 목표 완료의 현재 입력 검증은 별도로 수행한다.
+2. `head`는 **단위 브랜치의 tip SHA**다. accepted는 head와 검증 대상 내용 fingerprint를 고정한다. 수용 후 내용·단위 head가 바뀌면 SelfGated부터 재수용한다. 단, 제어면의 전달 commit이 검증 내용과 동일한 트리임을 확인한 경우 §8.6의 SHA 결속으로 수용을 유지한다. target 브랜치의 merge SHA는 deliveryResult.mergeHead에 기록하며 그 자체로 단위 head 변경이 아니다.
 3. Accepted는 적용되는 모든 필수 게이트와 deferred·dropped 외 모든 AC의 통과 증거를 요구한다. 검증된 적용 불가 상태는 통과가 아니며 §5.1의 처리와 리뷰를 따른다. 리뷰가 필요하면 같은 대상의 ship 판정도 요구한다. basis는 추가 리뷰 판정 유무다.
-4. 이번 review 제출에 미해결 must-fix가 있으면 그 제출의 ship은 거부한다. should-fix·nice만 있으면 리뷰어의 ship/fix 판정을 따른다. fix는 Implementing으로 돌아간다. ship은 현재 대상에 보존하며 과거 미해결 지적의 명시적 해소와 나머지 수용 조건을 충족해야 Accepted로 간다. 과거 지적 때문에 새 ship 제출을 막거나 그 판정을 지우지 않는다. reviewedHead·내용 fingerprint가 현재 대상과 다르면 판정을 거부하고 SelfGated로 간다.
+4. unresolved must-fix가 있으면 ship은 거부한다. should-fix·nice만 있으면 리뷰어의 ship/fix 판정을 따른다. fix는 Implementing, ship은 Accepted다. reviewedHead·내용 fingerprint가 현재 대상과 다르면 판정을 거부하고 SelfGated로 간다.
 5. openDecisions[].blocks의 AC만 deferred다. Scoped·Implementing에서 보류되지 않은 작업이 없으면 Stopped다. SelfGated 이후에는 활성 기준을 검증하고 Delivered까지 진행해 기다린다. 결정 도착 시 Implementing부터 보류 기준을 처리한다. 전달·권한 등 필수 행위 자체가 막히면 blocks가 비어도 Stopped이며 미전달 상태를 Closed로 만들지 않는다.
 6. tracker는 선택 사항이다. 동기화 실패는 큐로 남기고 계속한다. tracker가 있으면 Closed 직전에 최종 투영을 확인하며 실패 시 Delivered에 머문다. ops·review는 자기 종료 직전 상태에 머문다. 가용성은 그 외 전이 조건이 아니다.
 7. Blocked·Stopped는 모든 kind에 포함한다. 복귀 상태는 해당 kind의 허용 활동 상태여야 한다. 원장 불확실성과 검증 대상 변경을 먼저 검사한다. Blocked는 종료 문구를 쓰지 않는다.
-8. 전체 목표는 지속 실행되는 목표 감독기가 소유한다. 승인된 다음 작업이 남은 단위는 새 실행 컨텍스트에 인계한다. 다음 컨텍스트의 정확한 목표·인계 수신·실제 착수 확인 전에는 인계 완료를 출력하거나 이전 컨텍스트를 종료하지 않는다. 전체 목표 완료 기준을 충족하면 수신자 없이 마지막 단위를 닫을 수 있다. 실제 차단·사용자 중지는 Stopped와 재개 조건을 보존하며 단위를 Closed로 만들지 않는다. 계획 조정·구현·검증 전환·자동 압축은 단위 종료나 인계가 아니다.
+8. 한 세션은 합의된 작업 범위를 맡는다. 같은 범위 안의 단위 완료, 계획 조정, 구현·검증 전환과 자동 압축만으로 세션을 나누지 않는다. 범위·권한·독립 리뷰 책임이 실제로 바뀌면 목표와 인계를 다음 세션에 전달한다.
 
 review kind는 대상 X의 InReview를 수행한다. 자기 정상 경로는 [*]→InReview→Closed이고 공통 Blocked·Stopped도 허용한다. 출력은 X의 review attempt·head에 결속하며 제어면이 X에 반영하고 자기 레코드에는 출력 참조를 쓴다. 두 레코드 갱신은 X 잠금 다음 review 잠금 순서이며 같은 제출 ID 재처리는 멱등이다. 계약 검사는 X의 입력 스냅샷 기준이다.
-
-관리 목표의 `ops`와 `review`는 각각 관찰 또는 대상 반영 근거를 `profileCompletion`에 기록한 뒤 Scoped 또는 InReview에서 종료 조건을 기다린다. 정확한 후속 수신·착수 또는 전체 목표 완료를 확인해야 Closed로 전이한다. 검증된 프로필 결과는 Accepted·Delivered나 제품 게이트 통과를 만들어 내지 않는다.
 
 ## 5. Process Profile 과 Work Policy
 
@@ -249,13 +177,13 @@ review kind는 대상 X의 InReview를 수행한다. 자기 정상 경로는 [*]
 
 AC 커버리지는 변경이 있는 모든 kind(`chore`·`impl`·`impl-risk`·`design`)의 필수 게이트다. `ops` 와 `review` 는 변경이 없으므로 제외한다.
 
-목표 기준의 근거는 작업 종류에 맞는 명시적 연결을 사용한다. 변경 작업은 `{goalCriterion,acceptanceRef}`, ops는 `{goalCriterion,evidenceRef:{kind:"observation",id}}`, review는 `{goalCriterion,evidenceRef:{kind:"review",targetUnit}}`를 사용하며 한 연결에 여러 종류를 혼합하지 않는다. 관찰 근거는 승인된 파일 목록·정확한 digest, 제어면이 실제 수행한 E0 `file.read` 원장 intent·result와 불변 관찰 산출물을 결속한다. 허용 경로·실제 바이트·심볼릭 링크 경계를 검증하며 임의 셸 명령을 E0 읽기로 간주하지 않는다. 리뷰 근거는 검증된 불변 입력·출력과 대상 반영 영수증을 targetUnit·head·contentFingerprint·attempt·submission·verdict에 결속한다. `ship`과 `fix` 모두 요청된 리뷰 수행의 근거가 될 수 있으나 대상 제품의 수용·AC 통과·필수 게이트 실행을 대신하지 않는다. 계약 근거는 [ADR 0018](adr/0018-profile-specific-goal-evidence.md)에 있다.
-
 게이트 결과는 입력 fingerprint(대상 소스·lockfile·명령·설정·도구 버전의 내용 해시)가 같으면 재사용하고, 하나라도 바뀌면 무효다. fingerprint 를 확인할 수 없으면 재실행한다. 재사용은 통과 증거에만 적용하며, **실패 증거는 같은 fingerprint 라도 재실행한다**. 같은 fingerprint의 두 유효 실행이 다른 결과를 내면 비결정 게이트로 분류한다(§8.4). environment·harness·user-domain·unknown 실패는 비교에서 제외하고 product 실패와 정상 완료만 비교한다. 리뷰 세션은 `evidence rerun --gate <id>` 로 통과 증거도 독립 재실행할 수 있고, 그 결과가 다르면 같은 분류를 받는다.
+
+macOS에서 격리 게이트 자체를 검사하는 저장소 테스트는 fingerprint에 포함되는 `config.nestedIsolation: "sibling-sandbox"`를 명시한다. 호스트 제어면의 인증된 실행별 브로커가 내부 게이트를 형제 native sandbox로 실행하며, 외부 캡처 트리·선언된 출력·도구 경계와 원본 트리 차단을 강제한다. 입력 사본은 실행 전후 검증하고 실제 종료 상태와 stdout을 기존 증거 경로에 기록한다. 브로커 부재·유효하지 않은 요청은 실패하며 호스트 실행이나 테스트 제외로 대체하지 않는다. [ADR 0039](adr/0039-sibling-sandbox-self-tests.md)를 따른다.
 
 저장소에 실제로 구성되지 않은 검사에는 `not-applicable`을 기록한다. 이는 통과·실패·미실행과 구분하며 AC 커버리지를 제공하지 않는다. 적용 여부는 프로젝트 정본과 수용 대상의 불변 스냅샷에 결속된 근거로 제어면이 검증하고, 정책이 요구하는 독립 리뷰가 확인한다. 사용자 정책이 리뷰를 금지한 경우 해당 상태로 수용하지 않으며 실제 검사를 구성하거나 명시적 정책 변경을 적용할 수 있도록 안내한다. 검사 명령이 구성돼 있거나 정본·증거가 없고 달라졌거나 실패한 경우 적용 불가로 처리하지 않는다.
 
-제어면은 제공자가 반환한 입력을 현재 프로젝트의 실제 바이트와 독립적으로 대조하고, 검사 실행 대상과 그 결과를 동일한 불변 스냅샷에 결속한다. 실행 전후와 수용 직전에 모든 게이트 입력·대상을 다시 확인한다. 실행 도중 변경됐다 복원된 입력도 성공 근거가 되지 않도록 실행에 사용한 스냅샷을 고정하거나 동등한 무결성을 증명한다. 확인이 불가능하거나 경합이 생기면 결과는 미확정이며 재관찰·재검증한다.
+제어면은 제공자가 반환한 입력을 현재 프로젝트의 실제 바이트와 독립적으로 대조하고, 검사 실행 대상과 그 결과를 동일한 불변 스냅샷에 결속한다. 실행 전후와 수용 직전에 모든 게이트 입력·대상을 다시 확인한다. 실행 도중 변경됐다 복원된 입력도 성공 근거가 되지 않도록 실행에 사용한 스냅샷을 고정하거나 동등한 무결성을 증명한다. 확인이 불가능하거나 경합이 생기면 결과는 미확정이며 재관찰·재검증한다. 스냅샷 정리는 원 root의 device/inode와 OS 격리 경계에 결속한다. 중첩 macOS 실행의 정리는 호스트 브로커가 허용한 출력 하위에서만 수행하며, 정리 오류는 명령 결과와 원 오류를 보존한다([ADR 0064](adr/0064-broker-confined-snapshot-cleanup.md)).
 
 **AC 커버리지**는 수용 기준마다 통과한 검증 증거가 하나 이상 연결됐는지 보는 결정적 게이트다. 연결은 다음 규약으로 만든다.
 
@@ -264,6 +192,16 @@ AC 커버리지는 변경이 있는 모든 kind(`chore`·`impl`·`impl-risk`·`d
 3. 구현 스킬은 StageOutput 의 `coverage` 에 "어느 기준을 어느 테스트가 덮는다"를 제안할 수 있지만, 집계는 2 의 결과로만 한다.
 4. 테스트로 검증할 수 없는 기준(예: 문서 존재, 설정값, 정본 문서의 절 존재)은 `exec` 또는 `module` 게이트가 같은 방식으로 `covers` 를 낸다. 예: `design` 단위의 기준 "AC-1: 상태도에 Blocked 복귀 전이가 있다"는 `module` 게이트 `docs/gates/state-diagram.mjs` 가 mermaid 블록을 파싱해 전이를 확인하고 `{ok: true, covers: ["AC-1"]}` 를 낸다. `chore` 단위의 기준 "AC-1: 린트 경고 0"은 린트 게이트 설정의 `covers: ["AC-1"]` 선언으로 연결한다.
 5. 커버되지 않은 기준은 `uncovered` 목록으로 구현 단계에 피드백되어 검증을 추가하게 한다.
+
+기준의 기본 검증 방식은 제품·산출물 게이트다. 외부 운영 관찰이나 수용 뒤 전달 의무를 이 방식으로 잘못 기록한 경우 `unit acceptance correct`가 같은 단위의 원문을 유지하며 별도 검증 영수증을 추가한다. 제출된 미수용 SelfGated 단위에서만 허용하며, 진행 중 단계·전달 계획·불확실한 효과가 있으면 거부한다. 정확한 revision·기준 digest·원 요청과 정본 digest·head·내용 fingerprint 및 실제 사용자 승인과 출처 증거가 필요하다. 신뢰 제공자는 원 권한과 기록 불일치를 독립 검증하며 제품 요구나 제품 요구를 포함한 혼합 기준의 재분류를 거부한다.
+
+`observation`은 참조와 바이트 digest로 결속된 외부 관찰이며 제공자가 현재 대상·운영 문맥에서 재검증한다. `delivery`는 commit/push/pr/merge 중 최소 전달 수준과 원 실행 소유자(engine/external)다. 수용과 전달에서 정정 출처와 관찰을 다시 확인한다. 기준·정책·실패·증거·재시도 이력은 유지하고 covered/deferred/dropped를 설정하지 않는다. 분류·전달 소유자 변경·전달 수준 하향은 거부하며 관찰 갱신은 새 영수증으로 남긴다. 정정 뒤 기존 리뷰는 감사 이력에 보존하고 새 검증·리뷰를 요구한다.
+
+커버리지 계산과 acceptance-coverage 제공자는 제품 기준 투영을 사용한다. 제공자의 `record.acceptanceObligations`에는 전체 원문, `record.acceptanceCorrections`에는 정정 이력이 남고 정정 이력은 해당 게이트 fingerprint에 결속된다. 다른 필수 게이트는 유지한다. 관찰은 테스트 성공이나 covers로 바꾸지 않는다. 리뷰 handoff는 전체 기준과 정정 이력을 포함한다. 엔진 소유 의무는 전달 정책과 실제 엔진 전달 수준으로 강제한다. 외부 소유 의무는 원 delivery:none을 유지하고 실제 finish·완료 투영·close/reconcile·finalize 경계에서 신뢰 제공자의 현재 원격 증거를 검증한다. 제품 수용 전에 외부 PR을 요구하지 않는다. 외부 전달 증거는 수용 대상과 실제 repo/branch/base/head/내용에 결속된 별도 영수증이며 테스트나 엔진 실행 원장이 아니다. 동일 트리 직접 자식 외부 commit만 기존 commit 결속 검증으로 SHA를 결속하고 원 검증·리뷰 SHA를 보존한다. 누락·위조·stale 증거는 완료와 세션 종료를 막는다. 목표 완료 사전검사도 제품 증거와 원 정정 영수증으로 기준을 연결하며 관찰·전달을 테스트 성공으로 집계하지 않는다. 실제 목표 완료는 완료 경계 검증을 거친 Closed 단위를 요구한다. 요청·증거 형식과 복구 순서는 [동일 단위 검증 정정](acceptance-recovery.md)에 정의한다.
+
+승인된 goal amend는 열린 결속 단위의 목표 문구와 원 목표의 변경 이력을 함께 기록한다. 기존 정정은 목표 id·source가 같고 단위의 현재 목표 문구가 이력의 amend 결과와 같은 이력에서 objective·criteria만 복원하여 원 출처 digest와 정확히 일치할 때 유지한다. 목표 완료 사전검사는 이력이 목표 원장의 앞부분이고 그 시점 문구와 같은지도 대조한다. 원 정정·수용·리뷰는 보존하고 권한·대상·외부 전달은 기존 경계에서 현재 재검증한다. 다른 요청 필드·정본·기준 변경이나 알려지지 않은 목표 이력은 정정을 복원하지 않는다. 이전 배포본의 목표 변경으로 막힌 단위도 같은 승인된 공개 명령으로 원 이력을 연결한 뒤 기존 finish/finalize를 재개한다. [ADR 0040](adr/0040-goal-amendment-correction-provenance.md)과 [복구 계약](acceptance-recovery.md#목표-문구-변경과-기존-정정)을 따른다.
+
+사용자가 실제 범위를 축소하면 `unit acceptance drop`이 제출된 미수용 SelfGated 단위에서 정확한 한 활성 기준을 제외한다. 사용자 지시 원문·provenance와 정확한 revision·기준/source digest·현재 Git 대상에 결속된 별도 신뢰 검증을 요구한다. 원 id·text를 유지하며 status=dropped로 표시하고 이전 source·기준·리뷰를 acceptanceAmendments에 보존한다. 정책·실패·재시도·단계·증거 이력을 지우지 않으며 최신 증거에 stale 무효화 행을 추가하고 수용/리뷰를 비운다. 모든 게이트 fingerprint와 수용 경합 검증은 범위 변경 epoch에 결속한다. 제외된 기준의 이전 분류 정정은 역사로 유지하고 활성 의무에서 제외한다. 다른 기존 분류 정정은 바뀐 source에 대해 공개 correct로 재검증한다. 목표가 해당 기준을 계속 요구하면 목표 완료는 실패하며 기존 승인된 goal amend로 먼저 맞춘다. 계약과 복구 순서는 [승인된 기준 제외](criteria-changes.md)에 정의한다.
 
 ### 5.2 Work Policy 필드
 
@@ -275,6 +213,8 @@ AC 커버리지는 변경이 있는 모든 kind(`chore`·`impl`·`impl-risk`·`d
 
 사용자가 이미 진행 중인 단위의 정책 변경을 명시하면 공개 제어면이 변경 요청·사용자 입력 출처·이전 정책·새 정책·적용 revision을 기록한다. 안전한 단계 경계에서 적용하고, 수용·승인·전달 대상이나 권한이 달라지면 기존 증거를 재평가한다. 실행 중인 효과의 인자·대상·멱등 키는 바꾸지 않으며 불확실한 효과를 먼저 재관찰한다. 프로젝트 기본값의 변경만으로 과거 단위 기록을 소급 편집하지 않는다.
 
+잘못 기록된 마지막 delivery 정책 승인 출처는 공개 `unit policy approval-correct`로 원 행을 보존한 별도 감사에 정정한다. 미수용·미전달 단위와 현재 정책, 원 변경 행·revision·실측 대상에 결속된 신뢰 검증을 요구한다. 정정은 정책 값·원 증거·실패·리뷰를 바꾸거나 수용·전달 성공을 만들지 않는다. [ADR 0057](adr/0057-policy-approval-provenance.md)을 따른다.
+
 | 필드 | 값 | 기본값 | 설명 |
 |---|---|---|---|
 | `goal.class` | `task` \| `product-prelaunch` \| `product-live` | 없음 (§5.5 초기 설정; 비대화형만 `task` 를 `unconfirmed-default` 로) | 최종 목표 유형 (§5.3) |
@@ -282,6 +222,7 @@ AC 커버리지는 변경이 있는 모든 kind(`chore`·`impl`·`impl-risk`·`d
 | `authority.allow` / `authority.deny` | 부작용 종류 목록 | 없음 | `goal.class` 의 권한을 단위·프로젝트 단위로 조정 |
 | `retry.maxPerSignature` | 정수 1–5 | 2 | 같은 원인 서명에 대한 **재시도** 상한. 원 시도는 세지 않는다 (§8.3) |
 | `retry.maxResolver` | 정수 1–5 | 2 | 같은 원인에 대한 해결 세션(R) 기동 상한 |
+| `retry.onExhaustion` | `stop` / `root-cause` | `stop` | 명시 승인 시 동일 단위 진단·수정·재검증과 검증된 외부 수정의 재개를 허용한다 (§8.3) |
 | `review.mode` | `none` \| `conditional` \| `required` | `goal.class` 별 (§5.4) | 독립 리뷰 사용 정책 |
 | `review.by` | `session` \| `user` | `session` | 리뷰 주체. 사람 리뷰는 정책이 지정할 때만 |
 | `review.triggers` | 목록 | §5.4 | `conditional` 일 때 리뷰를 여는 조건 |
@@ -456,7 +397,6 @@ LLM 이 제어면의 결정을 우회하지 못하도록 두 가지를 둔다: �
 | handoff | Stage | Delivered 종료 준비 | 다음 단위·결과·검증 | 인계 초안 |
 | gates | Driver | SelfGated | 게이트 설정 | Evidence Record |
 | goal-register / goal-add-work | Driver | 전체 목표 | 승인된 목표·계획 | 목표와 남은 작업 기록 |
-| goal-run / goal-advance | Driver | 전체 목표 | 목표 ID·현재 revision | 감독 루프 시작·재개, 다음 승인 작업 기동 또는 진짜 terminal 상태 |
 | goal-block / goal-resume | Driver | 차단·복귀 | 기록된 원인·해결 근거 | 차단 상태·재개 기록 |
 | session-start | Driver | 세션 기동 | 목표·정책·불변 인계 | native 목표·착수 영수증 |
 | session-finish / session-stop / session-return | Driver | 완료·차단·리뷰 반환 | 결과·소유자·선택적 수신자 | 실제 이전 시 수신 확인, 허용된 종료 시 정확한 소멸 확인 |
@@ -469,11 +409,7 @@ LLM 이 제어면의 결정을 우회하지 못하도록 두 가지를 둔다: �
 
 `none` 이외의 수용은 Git 관찰의 `repo`·`branch`·`tree`·`indexTree`·`headTree`·`base`를 accepted에 고정한다. 작업트리의 검증 tree와 기존 HEAD의 headTree는 서로 다를 수 있다. finish 요청의 `delivery`는 `repo`·`branch`·`base` 기대값과 `message`·`title`·`body` 표시값, 선택적 `approvalRef`를 담는다. 기대값은 수용 대상을 덮어쓰지 않는다. Unit의 `deliveryPlan`은 전달 수준·대상·표시값을 고정하며 Delivering 재개에서 바꾸지 않는다.
 
-`unit finish`는 Accepted→Delivering→Delivered를 각각 저장한다. `none`은 외부 효과 없이 `deliveryResult = {level:"none",head:accepted.head,mergeHead:null,effectRefs:[]}`를 기록한다. Delivering 재개에서도 Git 어댑터로 수용 head·내용을 다시 검사하며 변경 시 SelfGated로 돌아간다. 게이트 제공자가 반환한 원 verdict·path·key 참조는 제품 cwd에서 해석되는 원형으로 증거에 보존한다. Delivered는 단위 내부 결과일 뿐 사용자에게 표시하는 세션 종료가 아니다. 제어면은 goal supervisor의 활성 소유권 아래 후속 작업을 선택하고 `session.start`·`session.deliver` intent를 저장한 뒤 새 컨텍스트를 실제 기동한다. 새 컨텍스트의 네이티브 목표·정확한 인계 packet 수신·실제 작업 착수를 확인한 경우에만 custody를 이전하고 사용자에게 `단위 종료 — 인계 완료`를 출력한다. 이전 모델 턴이 먼저 끝났다면 감독기는 그 턴의 최종 응답을 보류하고 후속 세션 확인 뒤 이 결과를 대신 출력한다. 목표에 다음 작업이 없으면 전체 완료를 판정하고, 실행할 수 없으면 이유·재개 조건과 함께 Blocked/Stopped로 반환한다. 감독기는 호스트의 턴 종료·네이티브 목표 상태를 관찰한다. 모델이 이 절차를 호출하지 않고 응답을 끝내도 supervisor는 그 응답을 목표 종료로 사용자에게 내보내지 않고 같은 durable goal에서 계속하거나 명시적으로 중단한다.
-
-후속 컨텍스트를 실제 기동하기 전에 제어면은 현재 입력에서 이전 단위의 accepted head·내용, 필수 게이트·리뷰·AC 증거와 전달 완료를 검증하고 `{unit,accepted,acceptance,evidence,reviewDecision,delivery,managedGoal,resultFields}`를 불변 봉인한다. `evidence`의 원문 보고서 digest·입력 fingerprint·스냅샷 참조를 보존한다. 관리 목표는 내용 주소로 저장한 단위 결과를 `release.result`로 참조하고, 독립 인계는 `handoffAttempt.seal`에 payload·digest를 저장한다. 후속 컨텍스트가 같은 checkout의 HEAD나 파일을 변경한 뒤 착수가 확인되어도, 이전 단위의 종료는 그 현재 checkout 대신 봉인된 이전 단위와 정확한 release·수신 영수증을 대조한다. 보류 없음·tracker 최종 투영·불변 결과 기록 조건은 유지한다. 봉인 누락·변조·release 불일치·수신 불확실성은 종료를 막으며 재개는 같은 봉인과 기동 intent를 사용한다. 후속 작업이 바꾼 입력으로 이전 봉인을 새로 만들거나 원 검증 증거를 고쳐 맞추지 않는다. 이 순서의 근거는 [ADR 0017](adr/0017-sealed-predecessor-handoff.md)에 있다.
-
-ops·review의 관리 종료는 위 봉인에 `profileCompletion`과 해당 관찰·리뷰의 불변 근거를 포함한다. 이 두 프로필에는 존재하지 않는 accepted·delivery를 요구하거나 채워 넣지 않는다. 후속 컨텍스트 기동 전 실제 프로필 완료 근거를 검증하고, 기존 tracker 최종 투영·결과 기록·정확한 수신 조건을 동일하게 적용한다.
+`unit finish`는 Accepted→Delivering→Delivered를 각각 저장한다. `none`은 외부 효과 없이 `deliveryResult = {level:"none",head:accepted.head,mergeHead:null,effectRefs:[]}`를 기록한다. Delivering 재개에서도 Git 어댑터로 수용 head·내용을 다시 검사하며 변경 시 SelfGated로 돌아간다. 게이트 제공자가 반환한 원 verdict·path·key 참조는 제품 cwd에서 해석되는 원형으로 증거에 보존한다. 승인된 다음 작업을 같은 세션이 계속하면 단위 결과와 남은 목표를 기록하고 해당 단위를 닫는다. 이 경로는 `session.start`, `session.deliver`, `session.close` 또는 종료 finalizer를 만들지 않는다.
 
 부모 세션의 `parentRuntime = {sessionId,cwd,incarnationId}`와 다음 작업의 `successor.cwd`는 서로 다른 경로일 수 있다. 런타임 설정은 부모 신원·cwd를 고정하고 `observe({cwd: parentRuntime.cwd, targetCwd: successor.cwd})`에서 부모의 실제 신원·cwd와 대상 경로를 독립 확인한다. 기동 후에는 다음 세션의 신원·incarnation·대상 cwd를 관찰한다. 기존 parentSessionId 입력은 동일 경로 동작을 유지하며 명시 부모 입력과 충돌하면 기동 전에 거부한다.
 
@@ -483,11 +419,13 @@ ops·review의 관리 종료는 위 봉인에 `profileCompletion`과 해당 관�
 
 제어면은 native 목표 상태에서 정확한 목표와 active 또는 실제 착수 이후 complete 상태를 확인하고, 정확한 요청과 그 뒤 실제 응답 또는 도구 실행을 각각 관찰한다. worker transport는 목표·prompt·packet digest와 thread·request·turn·실행 항목을 effect key·session·incarnation·cwd에 결속한다. 불변 인계는 실제로 읽었거나 native 목표 입력에 정확한 본문이 포함됐음을 확인한다. 최초 입력이 이미 제출됐거나 결과가 불확실하면 동일 intent를 재관찰하며 재입력·재기동하지 않는다. 동일 worker의 여러 native lock은 root-session metadata로 유일한 주 thread에 결속한다. busy 큐·composer·startup modal은 착수 증거가 아니다. 작업 착수 이후 interrupted 상태도 구분해 보존한다.
 
-실행기 또는 호스트가 목표 상태·훅 신뢰를 관찰할 수 없으면 미검증으로 남는다. 신뢰 우회 플래그를 자동으로 쓰지 않는다. 사용자 중단과 host의 목표 일시중지·반복 제한을 존중하며, 미완료 목표가 중단될 때는 남은 작업과 재개 조건을 보고한다.
+실행기 또는 호스트가 목표 상태·훅 신뢰를 관찰할 수 없으면 미검증으로 남는다. 신뢰 우회 플래그를 자동으로 쓰지 않는다. 훅을 관찰할 수 있는 관리 작업자(Codex)는 필수 플러그인 훅(SessionStart, Stop)이 같은 account·cwd에서 enabled·동기·trusted 또는 managed로 관측된 뒤에만 기동한다. 세션 어댑터의 사전검사가 시작 intent 기록 전에 이를 확인하고, 미충족이면 원인을 담아 거부하며 훅을 자동 승인하지 않는다. 관측한 훅의 event·key·hash는 시작 intent 인자 `enforcement`에 결속하고, 시작 검증은 현재 관측이 trusted이고 결속된 key·hash와 같을 때만 강제를 인정한다. 사전 관측이 없는 시작이나 기동 뒤 바뀐 hash는 원인과 함께 미검증이다. 공개 시작 복구가 예약하는 다음 attempt는 원 결속을 승계하지 않고 기동 전에 다시 관측한다([ADR 0067](adr/0067-codex-hook-trust-before-launch.md)). 사용자 중단과 host의 목표 일시중지·반복 제한을 존중하며, 미완료 목표가 중단될 때는 남은 작업과 재개 조건을 보고한다.
 
-실제 소유권 이전이나 리뷰 반환의 `returnTo`는 기존 수신 세션의 정확한 sessionId·incarnationId·cwd·executable이다. 새 successor와 함께 지정하지 않는다. 제어면은 관찰한 owner·recipient·result·handoff를 `sessionFinalization`에 고정한다. 별도 생존 프로세스의 `unit finalize <unit>`가 `session.deliver`로 결과를 한 번 제출하고 실제 수신·착수를 확인한 뒤 `session.close` intent를 기록한다. 종료 대상은 런타임 설정의 `parent.closable: true`와 `parent.workerExecutable`로 명시한 worker만이다. 셸·오케스트레이터·수신 세션은 종료하지 않는다. 원 session·incarnation·cwd·native thread를 재검사하고 실제 소멸을 생존 프로세스에서 확인한 뒤에만 소유자 종료를 확정한다. 미수신·실패·불확실성은 원래 intent를 유지하며 재관찰한다.
+실제 소유권 이전이나 리뷰 반환의 `returnTo`는 기존 수신 세션의 정확한 sessionId·incarnationId·cwd·executable이다. 새 successor와 함께 지정하지 않는다. 제어면은 관찰한 owner·recipient·result·handoff를 `sessionFinalization`에 고정한다. 별도 생존 프로세스의 `unit finalize <unit>`가 `session.deliver`로 결과를 한 번 제출하고 실제 수신·착수를 확인한 뒤 `session.close` intent를 기록한다. 종료 대상은 런타임 설정의 `parent.closable: true`와 `parent.workerExecutable`로 명시한 worker만이다. 셸·오케스트레이터·수신 세션은 종료하지 않는다. 원 session·incarnation·cwd·native thread를 재검사하고 실제 소멸을 생존 프로세스에서 확인한 뒤에만 소유자 종료를 확정한다. 호출 프로세스의 조상 중 소유자 프로세스·worker이거나 소유자 단말에 붙은 것이 있으면 소유자와 함께 끝나므로 close intent 전에 거부하고 아무것도 기록하지 않는다. 대기 없는 `unit finalize`는 이때 분리된 finalizer를 기동해 종료를 넘긴다([ADR 0078](adr/0078-surviving-session-closer.md)). 미수신·실패·불확실성은 원래 intent를 유지하며 재관찰한다.
 
 전체 목표 완료 또는 수신자가 없는 실제 차단·사용자 일시중지에는 successor나 returnTo를 만들지 않는다. 목표 완료 근거 또는 Stopped 상태·원인·객관적인 재개 조건과 결과를 영속 기록해 사용자에게 보고한다. 수신자가 없으므로 native 수신·목표 활성·착수 영수증을 요구하지 않는다. 허용된 관리 worker의 자동 종료가 요청된 경우에만 생존 제어면이 정확한 소유자의 소멸을 별도로 확인한다. 허용되지 않은 셸·오케스트레이터와 사용자 소유 terminal은 유지한다.
+
+cmux 종료는 모든 surface 유형을 포함하는 완전한 목록과 정확한 소유자·수신자·경로를 다시 확인한다. 전용 관리 workspace는 지원되는 `close-workspace`로 직접 닫고 대체 surface를 생성하지 않는다. 공유·외부 workspace는 정확한 소유자 surface만 닫는다. 원장은 파괴 명령 전에 선택한 종료 대상을 원 close 인자에 결속해 저장한다. 응답 유실 뒤에는 같은 대상만 재관찰하며 이미 시도한 명령을 반복하지 않는다. 선택한 workspace 또는 surface가 실제 목록에서 사라져야 완료한다. 지연된 목록은 제한 안에서 재관찰하고, 소유자가 사라져도 관리 workspace의 정리가 증명되지 않으면 완료를 확정하지 않는다. [ADR 0063](adr/0063-managed-workspace-closure.md)를 따른다.
 
 ### 7.3 단계 계약 (공통 봉투)
 
@@ -513,11 +451,11 @@ stage 열거값은 `scope | implement | gates | root-cause | review | handoff`�
 | submissionId | string | 제출 고유 ID. 동일 ID의 재제출은 같은 payload digest일 때만 멱등이며 다른 payload는 거부 |
 | status | done / blocked / needs-decision / needs-diagnosis | 전이 요청. done은 비차단 열린 결정과 함께 가능. needs-decision은 단계 완료 불가, needs-diagnosis는 수정 전 진단 요청 |
 | summary | string | 3문장 이내 |
-| acceptance, scopePaths | object[], string[] | scope에서 필수. scopePaths는 제품 루트 상대 경로·glob. 절대 경로·상위 탈출·소유 밖 symlink 거부 |
+| acceptance, scopePaths | object[], string[] | scope에서 필수. scopePaths는 제품 루트 상대 경로·glob. glob 문자가 없는 경로는 그 파일 또는 디렉터리와 그 아래 전부를 뜻한다. 절대 경로·상위 탈출·소유 밖 symlink 거부. 수용 전 단위의 범위 누락은 사용자 승인으로 `unit scope amend`가 경로를 더하고 이전 범위를 기록한다(수용 기준은 바꾸지 않는다). 이탈 Finding은 그 뒤 `unit scope recheck`로 해소한다 |
 | changedPaths | string[] | Git으로 교차 확인 |
 | coverage | [{acceptanceRef, evidenceHint}] | 제안만 하며 증거 집계에 사용하지 않음 |
 | findings | Finding[] | 지적 목록 |
-| verdict, reviewedHead | ship / fix, string | review에서 필수. 이번 제출의 미해결 must-fix+ship 거부, 입력 SHA 불일치 거부. 과거 지적은 별도 해소 전 수용을 차단하되 새 ship은 보존 |
+| verdict, reviewedHead | ship / fix, string | review에서 필수. unresolved must-fix+ship 거부, 입력 SHA 불일치 거부 |
 | riskAssessment | object | impl-risk implement에서 필수 (§7.4) |
 | handoff | object | handoff에서 목표·기준·결정·변경·검증·남은 일·첫 행동 초안 |
 | assumptions | [{decision,basis,reversible}] | 근거 있는 추론 결정 |
@@ -541,9 +479,9 @@ stage 열거값은 `scope | implement | gates | root-cause | review | handoff`�
 }
 ```
 
-kind는 review/diagnosis/scope-guard/coverage/shared-path, severity는 must-fix/should-fix/nice다. case는 필수다. 제어면의 scope-guard·coverage·shared-path는 must-fix다. scope-guard는 목표별 E1 허용 경로 이탈이며 prelaunch의 명시된 제품 소유 경로는 단위 scopePaths 밖이어도 허용된다. productPaths가 없으면 확정된 scopePaths를 사용하며 명시적 빈 productPaths는 허용 경로 없음이다. classification은 diagnosis만 product/harness/environment/user-domain으로 확정해 돌려준다. 불명 실패는 확정 전 재시도·R을 열지 않는다. Finding은 추가 전용이며 해소는 resolvedAt으로 표시한다. `unit scope recheck`는 기존 승인 경로에 모두 포함되는 제어면 생성 scope-guard만 원문·인덱스·digest를 scopeRechecks에 보존하며 해소한다. 경로 권한을 추가하거나 리뷰어 지적을 해소하지 않는다.
+kind는 review/diagnosis/scope-guard/coverage/shared-path, severity는 must-fix/should-fix/nice다. case는 필수다. 제어면의 scope-guard·coverage·shared-path는 must-fix다. scope-guard는 목표별 E1 허용 경로 이탈이며 prelaunch의 명시된 제품 소유 경로는 단위 scopePaths 밖이어도 허용된다. productPaths가 없으면 확정된 scopePaths를 사용하며 명시적 빈 productPaths는 허용 경로 없음이다. classification은 diagnosis만 product/harness/environment/user-domain으로 확정해 돌려준다. 불명 실패는 확정 전 재시도·R을 열지 않는다. Finding은 추가 전용이며 해소는 resolvedAt으로 표시한다. `unit scope recheck`는 기존 승인 경로에 모두 포함되는 제어면 생성 scope-guard만 원문·인덱스·digest를 scopeRechecks에 보존하며 해소한다. 현재 승인 Git base가 있는 경우 동일 제출 대상의 root·branch·HEAD·tree·baseRef·merge-base를 검증하고 Git/단위 잠금 아래 상류 전용 경로를 제외한다. 단위 diff·단위 전용 커밋·검증되지 않은 단계 변경에 포함된 경로는 상류와 겹쳐도 단위 범위를 따른다. 마지막 완료 시도의 원 체크포인트와 현재 전체 tree가 승인 상류의 깨끗한 두 부모 병합에 결속되는 경우만 별도의 단계 상류 귀속을 기록한다. 이미 대상에 머지된 단위는 그 HEAD를 처음 도입한 실제 대상 first-parent merge의 이전 비교 base를 복원하며 빈 diff로 단위 수정을 지우지 않는다([ADR 0060](adr/0060-proven-stage-base-integration.md)). 제출 full-content 증거는 체크포인트 inspection의 독립 contentTree와 비교하고 단위 diff도 같은 content view에서 계산한다. Git ignore가 추가로 제거한 checkpoint tree와 제외 목록은 별도 결속해 보존하며, full 내용 변경·위조 관찰·검사 중 projection 변경은 거부한다([ADR 0026](adr/0026-full-content-and-checkpoint-projections.md)). 원 지적과 현재 귀속 근거를 영수증에 보존하며 stale 관찰은 거부한다([ADR 0025](adr/0025-current-base-scope-revalidation.md)). 경로 권한을 추가하거나 리뷰어 지적을 해소하지 않는다.
 
-`unit finding resolve`는 현재 revision·head·내용 fingerprint, 원 지적 인덱스/digest, 완료된 독립 ship 리뷰의 원본 입력·출력, 실제 리뷰어, 지적별 수정 보고서 바이트 digest와 검증된 사용자 권한에 결속한다. 리뷰어 작성 review/coverage 지적만 해소하며 classification은 원인 분류이고 해소 권한을 대신하지 않는다. provider.verifyUserInput은 정확한 요청 digest와 실제 독립성·출처·수정 증거를 검증한다. 최신 대상·수용 기준·게이트 증거가 다르거나 후속 구현/리뷰가 있으면 거부한다. 원 지적·단계·증거·실패는 보존하고 findingResolutions에 영수증을 추가한다. 같은 요청은 멱등이고 충돌·오래된 revision·부분 오류는 쓰지 않는다.
+`unit finding resolve`는 현재 revision·head·내용 fingerprint, 원 지적 인덱스/digest, 완료된 독립 ship 리뷰의 원본 입력·출력, 실제 리뷰어, 지적별 수정 보고서 바이트 digest와 검증된 사용자 권한에 결속한다. 새 리뷰 제출은 해소 책임이 있는 review/coverage 종류와 공백이 아닌 id·site·claim·case·fix만 허용한다. 리뷰어 작성 review/coverage 지적을 해소하며, 과거 계약의 diagnosis/scope-guard/shared-path 지적은 완료된 원 리뷰의 입력·출력 digest와 정확한 지적 인덱스/digest를 검증하는 originalReview 출처가 있어야 해소한다([ADR 0063](adr/0063-review-finding-resolution-ownership.md)). 제어면 생성 지적은 리뷰 해소 대상이 아니다. classification은 원인 분류이고 해소 권한을 대신하지 않는다. provider.verifyUserInput은 정확한 요청 digest와 실제 독립성·출처·수정 증거를 검증한다. 최신 대상·수용 기준·게이트 증거가 다르거나 후속 구현/리뷰가 있으면 거부한다. 원 지적·단계·증거·실패는 보존하고 findingResolutions에 영수증을 추가한다. 같은 요청은 멱등이고 충돌·오래된 revision·부분 오류는 쓰지 않는다.
 
 과거 unresolved must-fix로 수용이 막혀도 현재 대상과 일치하는 ship은 유지한다. 구버전이 지운 ship은 같은 명시적 해소 검증을 통과한 원본 완료 리뷰로만 복원하고 이전 판정을 영수증에 보존한다. ship 자체는 해소가 아니며 unit accept가 게이트·커버리지·남은 지적을 별도로 재판정한다. 공개 요청 형태와 provider 튜플은 [첫 실행 안내](getting-started.md#기존-지적의-명시적-해소)에 정의한다.
 
@@ -558,7 +496,8 @@ StageOutput→Unit Record→다음 StageInput.data로만 데이터를 전달한�
 | 제어면 생성 | request, unit, kind, goal, policy, policySources, canon, tracker, isolation, acceptance, scopePaths, evidence, changedPaths, diff, handoff, failures, feedback, assumptions, openDecisions, next |
 | 제어면 매 단계·실패 | state, blockedFrom, stoppedFrom, stages, feedback, failures, changedPaths, diff, accepted, next |
 | 증거면 SelfGated | evidence, acceptance[].status(covered) |
-| 제어면 결정 처리 | acceptance[].status(deferred/dropped), openDecisions[].answer |
+| 제어면 결정 처리 | acceptance[].status(deferred/open), openDecisions[].answer |
+| 제어면 승인된 범위 변경 | acceptance[].status(dropped), acceptanceAmendments |
 
 | 단계 | reads | writes |
 |---|---|---|
@@ -584,7 +523,7 @@ impl-risk의 implement는 `riskAssessment: {threats, boundaries, scenarios: [{ac
 |---|---|---|---|
 | E0 | 읽기, 계산 | 조회, 테스트 실행 | 재실행 |
 | E1 | 작업트리 변경 (미커밋) | 구현 중 편집 | 앞으로 고침. 체크포인트는 읽기 전용 참조 |
-| E2 | 로컬 영속 변경 | 커밋, 의존성 설치, 생성 파일, 로컬 DB | 새 변경으로 고침. 과거로 되돌리는 명령은 정확한 복구 대상·기준 상태·변경 폐기 범위에 대한 사용자 명시 승인 안에서만 |
+| E2 | 로컬 영속 변경 | 커밋, 의존성 설치, 생성 파일, 로컬 DB | 새 변경으로 고침. 과거로 되돌리는 명령은 사용자가 `git` 을 명시한 경우만 |
 | E3 | 공유·외부 변경 | push, PR, 티켓 상태, 알림, 배포, 마이그레이션 | 멱등 확인 후 보정 변경. 보정 가능 여부는 §5.3 권한 매트릭스 |
 | E4 | 되돌릴 수 없음 | 데이터 삭제, 비밀 노출, 운영 변경 | 수행 가능 여부는 §5.3 권한 매트릭스. 수행 전 원장에 의도 기록, 자동 재시도 없음 |
 
@@ -611,6 +550,11 @@ impl-risk의 implement는 `riskAssessment: {threats, boundaries, scenarios: [{ac
   - 상한+1 번째 발생: 상한 도달, 중단 보고. 기본값 2 에서는 3 번째 발생이다.
   - `maxPerSignature: 1` 이면 2 번째 발생이 곧 상한이라 진단 단계 없이 보고한다.
 - 상한에 이르면 그 서명에 의존하는 작업을 멈추고 서명·재현·진단을 한 번 보고한다. 독립 작업은 계속한다.
+- `retry.onExhaustion: root-cause`를 명시한 단위에서 `unit fail --gate <id>`가 현재 격리된 제품 게이트 실패를 원 서명에 결속한다. 상한에 이르면 실패 당시 대상과 증거를 읽은 `root-cause` 제출이 선행한다. `unit retry`가 원 단위를 Implementing으로 복귀시키고 실패·정책 출처·진단을 영수증으로 남긴다. 원 시도, 재시도, 해결 세션 한도는 유지한다.
+- 수정 제출은 허용 경로의 변경과 검증 대상을 결속한다. 일반 `unit accept`가 원 검증 명령과 새 입력을 확인해 실패 게이트부터 실행한다. 이전에 시도한 입력은 거부한다. 게이트가 계속 실패하면 이전 실패 사례의 일부가 실제 통과하고 새 실패가 없을 때만 다음 진단을 허용한다. 무진전·불확정 증거는 중단한다. 대상 게이트를 통과하면 나머지 필수 게이트와 리뷰를 그대로 적용한다.
+- 외부 효과의 실행 여부가 원장에서 불확정이면 수정 승인과 재검증을 중단하고 기존 효과의 관찰·확정을 요구한다. 상한 후 수정 단계에는 등록된 외부 효과를 실행하지 않는다.
+- 제품·하네스의 외부 수정은 원 실패의 진단 후 신뢰 제공자가 실제 수정과 성공한 원 재현을 검증한다. `unit retry --request`는 실패·진단·정책·대상·증거에 결속된 영수증을 남기고 기존 `unit resume`가 이를 재검증해 원 단위의 필수 게이트 재검증을 요구한다. 같은 관찰 재사용과 활성 해결 세션 중복을 거부하며 registry와 단위 영수증 사이의 중단은 같은 요청으로 조정한다. 계약은 [상한 이후 근본 원인 복구](retry-recovery.md)에 정의한다.
+- 캡처된 제품 게이트의 실제 원인이 검증기 또는 환경이면 원 보고서·실패·registry 분류를 보존하고 root-cause에 실제 분류를 제출한다. `unit retry --request`의 명시적 classification은 신뢰 제공자가 원 보고서·분류·수정·원 실패 재현 성공을 검증한 경우만 허용한다. 일반 진단은 SelfGated에서, 상한 진단은 기존 resume 뒤 필수 게이트와 기존 독립 리뷰를 거친다. 첫 필수 게이트 재검증 완료 전에 신뢰 검증을 반복하고 대상·게이트 fingerprint를 classificationRevalidations에 보존한다. 후속 리뷰 수정에도 원 보고서·실패 바이트 검증은 유지한다([ADR 0041](adr/0041-captured-gate-classification-correction.md)).
 - 첫 발생이라도 구현 스킬이 `needs-diagnosis` 를 내면 재시도 전에 `root-cause` 를 먼저 한다. 그 진단은 재시도 횟수를 쓰지 않는다.
 - 해결 세션(R)은 깊이 1, 동일 causeKey 중복 기동 금지, 최대 retry.maxResolver(기본 2, 범위 1–5)회다. 제어면은 공통 저장소 잠금 안에서 횟수·활성 예약을 확인하고 기동 전 슬롯을 예약한다. 실행 불명은 슬롯을 유지해 조사한다. 외부 실행 부재가 확인된 사전 실패만 예약을 반환한다. 참조 문서·진단·R은 상한을 해제하거나 카운터를 지울 수 없다. 상한 도달 시 원 활동 상태를 stoppedFrom에 보존해 Stopped로 간다.
 - 두 상한은 Work Policy 의 일반 상속 순서로 바꾼다. 상한을 올려도 서명 단위 집계와 중복 기동 금지는 유지된다.
@@ -652,15 +596,13 @@ flowchart TB
   2. **범위 가드**: 바뀐 경로가 목표별 E1 허용 경로(task·live는 scopePaths, prelaunch는 명시된 productPaths 또는 부재 시 scopePaths) 밖이면 Finding(`scope-guard`, `must-fix`)을 만들고 앞으로 고치게 한다. 자동으로 되돌리지 않는다.
   3. **읽기 참조**: 이전 상태가 필요하면 `git show <ref>:<path>` 로 읽고 현재 트리를 고친다.
   4. **리뷰 입력**: 리뷰 세션이 단계별 diff 를 본다.
-- 복원 명령(`git reset`, `git checkout <ref> -- <path>`, `git restore --source`)은 제어면이 자동 실행하지 않는다. 정확한 복구 대상·기준 상태·변경 폐기 범위에 대한 사용자 명시 승인이 있을 때만 그 범위에서 수행한다. Git의 단순 언급이나 과거 상태의 읽기 요청은 복구 승인이 아니다.
+- 복원 명령(`git reset`, `git checkout <ref> -- <path>`, `git restore --source`)은 제어면이 실행하지 않는다. 사용자가 "git"을 명시한 경우에 한해 사용자 지시로만 쓴다.
 - 다른 작업자의 변경은 되돌리지 않는다.
 - 체크포인트 ref 는 하네스가 지우지 않는다(`checkpoint.retain` 기본 `keep`). 정리는 별도의 정리 작업이 정책으로 수행한다. 원격에는 push 하지 않는다.
 
 ### 8.6 Effect Ledger
 
 E2 이상의 부작용은 수행 전에 의도를, 수행 후 결과를 원장에 기록한다. 원장은 단위별 `<stateRoot>/units/<unit>/ledger.ndjson` 이며 추가 전용이다. key는 등록표의 필드로 만든 canonical JSON의 해시다. 필드 누락·미등록 effect·caller의 class/key/result 덮어쓰기는 거부한다. 확장도 스키마·등급·키 필드·실행기·검증기를 모두 등록해야 한다.
-
-목표 관찰 근거를 만드는 E0 `file.read`도 승인 요청의 파일 목록·digest와 실제 읽기 결과를 원장에 남긴다. 이 기록은 읽기 사실의 증거이며 쓰기·셸 실행 권한을 부여하지 않는다.
 
 | effect | 등급 | 키 필드 |
 |---|---|---|
@@ -679,6 +621,7 @@ E2 이상의 부작용은 수행 전에 의도를, 수행 후 결과를 원장�
 | session.start | E3 | unit, role, attempt |
 | session.deliver | E3 | session, incarnation, resultDigest |
 | session.close | E3 | session, incarnation |
+| session.wake | E3 | watchId, stateRoot, goalId, custodyDigest, conditionDigest, run |
 | data.delete | E4 | resource, selectionDigest |
 
 대상 소유권·운영 환경·불가역성은 등록 스키마의 필수 메타데이터로 어댑터가 검증한다. 불가역이면 E4로 올리며 스킬 신고로 낮추지 않는다.
@@ -732,7 +675,7 @@ E2 이상의 부작용은 수행 전에 의도를, 수행 후 결과를 원장�
 | 모든 단계 | 인증·한도·권한 | 사용자 영역 | R 없이 알림. 필수 단계·전달 차단이면 blocks가 비어도 Stopped | 조건 충족 후 복귀 |
 | 모든 단계 | 작업관리 도구 동기화 실패 | 하네스/환경 | 큐에 보존하고 작업 계속. 종료 직전만 최종 반영 확인 | 최종 반영 미완료 보고 |
 
-실패가 아닌 **재개 사건**: 세션 종료·자동 컨텍스트 압축·사용자 `/clear` 는 실패로 분류하지 않고 서명·상한·해결 세션의 대상이 아니다. 자동 압축·계획 조정·구현과 검증 전환은 단위 경계가 아니며 같은 세션에서 계속한다. 세션이 실제로 바뀌거나 단위가 끝나면 목표 감독기가 §8.8의 Unit Record·원장·인계에서 같은 목표를 재개한다.
+실패가 아닌 **재개 사건**: 세션 종료·자동 컨텍스트 압축·사용자 `/clear` 는 실패로 분류하지 않고 서명·상한·해결 세션의 대상이 아니다. 자동 압축은 세션이나 단위 경계가 아니며 목표·결정·변경·검증·남은 일을 보존해 같은 세션에서 계속한다. 세션이 실제로 바뀌는 경우 새 세션이 §8.8의 Unit Record·원장·인계에서 같은 지점을 재개한다.
 
 ### 8.8 재개 판정
 
@@ -744,7 +687,7 @@ E2 이상의 부작용은 수행 전에 의도를, 수행 후 결과를 원장�
 4. 마지막 Evidence Record 의 fingerprint 와 현재 입력 fingerprint 비교
 5. 작업관리 도구 (투영이므로 불일치하면 갱신 대상)
 
-fingerprint 가 달라진 증거는 무효이고 해당 게이트부터 다시 실행한다. 재개 단계는 `blockedFrom`(Blocked) 또는 `stoppedFrom`(Stopped)이며, 항상 구현 단계로 돌아가지 않는다.
+fingerprint 가 달라진 증거는 무효이고 해당 게이트부터 다시 실행한다. 재개 단계는 `blockedFrom`(Blocked) 또는 `stoppedFrom`(Stopped)이며, 항상 구현 단계로 돌아가지 않는다. `rerun-gate`·`revalidate`가 필요한 미전달 변경 단위의 원 단계가 SelfGated·InReview·Accepted이면, 제어면은 효과·Git/체크포인트·전체 증거 지문·작업관리 투영을 확인하고 같은 단위를 원 단계로 복구한 뒤 SelfGated로 전환한다. 중단 소유자의 권한·종료와 revision 검증은 전환 전에 반복한다. 원 증거는 보존하고 무효화 행은 stale·빈 coverage로 추가하며, 이전 수용·리뷰는 resumeRevalidations에 보존하고 현재 수용·리뷰를 해제한다. 새 수용은 현재 입력의 필수 게이트와 정책상 독립 리뷰를 요구한다. Scoped·Implementing은 증거를 무효화하고 원 단계의 미완료 작업을 재개하며 정상 제출 후 필수 게이트를 실행한다. Delivered·Closed·호환되지 않는 단위 종류·전달 계획·전달 결과·충돌하는 종료가 있으면 이 경로로 재개하지 않는다. 독립 증거 rerun의 동일 입력 계약은 바꾸지 않는다([ADR 0036](adr/0036-executable-resume-revalidation.md)).
 
 ### 8.9 중단 보고
 
@@ -759,13 +702,13 @@ fingerprint 가 달라진 증거는 무효이고 해당 게이트부터 다시 �
 | 재개 조건 | 객관적으로 검사 가능한 조건 |
 | 다음 소유자 | 사용자 또는 해결 세션 |
 
-실제 세션 종료 시 결과 파일의 마지막 줄은 다음 셋 중 하나다. 인계가 필요한 단위가 Delivered여도 후속 세션의 인수·착수를 확인하기 전에는 단위 종료 문구를 내지 않는다. `단위 종료 — 인계 완료`는 그 확인 뒤 이전 세션에 반환하는 결과이며 전체 목표의 종료를 뜻하지 않는다. 전체 목표 완료와 수신자 없는 중지는 각각 별도의 아래 결과를 내며 수신자를 요구하지 않는다. Blocked는 supervisor가 복구를 진행하는 동안 종료 결과를 내지 않는다.
+실제 세션 종료 시 결과 파일의 마지막 줄은 다음 셋 중 하나다. 단위 완료 후 같은 범위의 작업을 같은 세션에서 계속하면 단위 결과를 기록하되 세션 종료를 발생시키지 않는다. 세션 어댑터는 실제 종료에만 이 계약을 사용한다. Blocked는 복구 중이므로 종료 결과를 내지 않는다.
 
 | 상황 | 마지막 줄 |
 |---|---|
-| 단위 완료, 후속 세션 인수·착수 확인됨 | `단위 종료 — 인계 완료: <경로> · 다음: <단위>` |
-| 전체 목표 완료 | `전체 목표 완료 — <목표>` |
-| Stopped로 멈춤 | `목표 중단 — <분류> · 재개: <객관 조건>` |
+| 단위 완료, 승인된 다음 단위 있음 | `단위 종료 — 인계: <경로> · 다음: <단위>` |
+| 단위 완료, 전체 목표 완료 | `단위 종료 — 완료` |
+| Stopped로 멈춤 | `단위 종료 — 중단: <분류> · 재개: <객관 조건>` |
 
 ### 8.10 사용자 알림과 추론 결정
 
@@ -776,7 +719,7 @@ fingerprint 가 달라진 증거는 무효이고 해당 게이트부터 다시 �
 **사용자 알림 대상**(`openDecisions[].kind`): 아래 순서대로 preference / authority / canon-conflict / external-access / retry-limit 중 하나다.
 1. 소거 후에도 둘 이상이 남고 제품 의미·UX·가격·위험 허용도에 영향이 있는 결정
 2. `goal.class` 권한상 승인이 필요한 부작용 (§5.3)
-3. 정본 간 모순, 또는 구현·작업관리 상태가 승인된 정본과 다른 경우의 제품 갭
+3. 정본 간 또는 정본과 코드 사이의 실제 모순
 4. 인증·한도·외부 승인
 5. 같은 서명의 재시도 상한 도달 (§8.9)
 
@@ -843,46 +786,36 @@ fingerprint 가 달라진 증거는 무효이고 해당 게이트부터 다시 �
 | tracker | null 또는 `{adapter,ref,projectionRevision,projected}`. null이면 투영 의무 없음 |
 | openDecisions[] | `{id,kind,question,options,blocks,requiredAction,canonRefs,notifiedAt,answer}` |
 | approvals[] | §8.6의 사용자 승인 레코드 |
+| externalDeliveryEvidence[] | 원 소유자 external인 전달 의무의 읽기 전용 원격 검증 영수증. 요청·수용·현재 대상 digest와 원본 참조·digest·전후 SHA 결속을 추가 전용으로 보존한다 |
+| acceptanceAmendments[] | 승인된 제외의 request/userInputRef/requestDigest/beforeSource/before/after/previousReview/revision/changedAt. 원 기준과 증거·실패 이력을 보존한다 |
+| acceptanceCorrections[] | `{request,userInputRef,requestDigest,revision,correctedAt,previousReview}`. 같은 기준의 최신 영수증을 적용하며 전체 이력과 원 acceptance는 보존한다 |
 | next | null 또는 `{unit,handoff}`. handoff는 path·digest 참조 |
-| 인계 봉인 | §7.2의 불변 단위 결과. `accepted`·기준·증거·리뷰·전달·관리 목표·결과 필드를 기동 전 고정하며 관리 목표의 `release.result` 또는 독립 `handoffAttempt.seal`에서 참조한다 |
-| profileCompletion | ops의 승인 관찰 근거 또는 review의 검증된 입력·출력·대상 반영 영수증에 대한 불변 참조. 제품 accepted·게이트 coverage와 구분한다 |
 
-전체 목표는 Unit Record와 별개인 제어면 정본이다. 목표는 목적·완료 기준·승인 범위·남은 작업·정책 참조·revision·상태·차단 및 해소 이력·현재 custody를 보존한다. 세션 custody와 호스트의 native 목표·요청·착수 영수증은 해당 목표·단위·effect·세션 incarnation에 결속된다. 목표의 완료는 마지막 단위의 수용만으로 추정하지 않고 모든 전체 목표 기준의 유효한 근거와 남은 작업 부재를 확인한다. 목표·원장·잠금의 프로세스 중단 복구는 데이터 손실이나 동시 소유자를 만들지 않는다.
+전체 목표는 Unit Record와 구분된 제어면 정본에 목적·완료 기준·승인 범위·남은 작업·정책 참조·revision·상태와 차단/해소 이력을 보존한다. 세션 custody와 native 목표·요청·착수 영수증은 해당 목표·단위·effect·incarnation에 결속된다. 목표의 완료는 마지막 단위의 수용만으로 추정하지 않고 각 전체 목표 기준의 유효한 근거와 남은 작업 부재를 확인한다. 목표·원장·잠금의 프로세스 중단 복구는 데이터 손실이나 동시 소유자를 만들지 않는다.
 
-### 9.2 전체 목표 기록과 상태
+관리 native 목표의 불확실한 기동은 [동일 수신자 복구](native-goal-recovery.md)를 따른다. 제어면은 최초 native 입력 전 같은 intent에 제출 경계를 동기화하고 재검증·crash 후 중복 입력하지 않는다. native 목표 부재와 실제 빈 이력·대기열 부재를 구분하며, 확인할 수 없는 상태는 성공이나 재제출 근거가 아니다.
 
-전체 목표는 사용자가 승인한 결과를 여러 작업 단위에 걸쳐 추적한다. 목표의 `class`는 §5의 권한 정책 값이고, 여기서 말하는 전체 목표 자체와 다른 개념이다. Unit Record의 `goal` 필드는 정책 분류만 담으며 전체 목표의 본문이나 완료 상태를 대체하지 않는다.
+실행 정책 변경 후에도 기존 session.start는 원 intent의 전체 인자·snapshot·계정으로 재관찰한다. [정책 변경 기동 복구](session-policy-recovery.md)의 공개 `unit session-recover`는 정확한 사용자 승인과 신뢰된 원 계정의 terminal non-start 증명으로만 같은 단위의 다음 attempt를 예약한다. 원 수신자 종료·대기 작업 취소·실제 미착수를 모두 확인하며 원 결과를 조작하지 않는다. 원장 폐기 기록은 원 intent와 다음 불변 인자를 결속하고 옛 key 재실행을 막는다. 기동·예약·목표 정책 변경은 같은 목표 잠금으로 직렬화하며 원 실패·제출 경계를 보존한다. 현재 blocked goal·Stopped 대상의 미등록 리뷰도 같은 공개 복구에서 원 계정의 terminal non-start·출처 있는 권한·전체 대상 결속을 검증한 정리 관찰로 원 intent만 폐기한다. 리뷰/종료 영수증이나 다음 실행 인자를 만들지 않으며 같은 리뷰 단위의 다음 기동은 정상 대상 복구 후 현재 snapshot으로 수행한다.
 
-| 정보 | 필수 의미 |
-|---|---|
-| 목적과 승인 출처 | 달성할 사용자 결과와 승인 근거를 보존한다. 에이전트 산출물만으로 사용자 승인을 추정하지 않는다. |
-| 완료 기준 | 안정된 식별자·설명·상태를 가지며 유효한 수용·검증 근거를 참조한다. 단위 acceptance는 목표 기준에 명시적으로 연결한다. |
-| 승인 범위와 남은 작업 | 승인된 범위, 연결된 단위, 미배정 작업, 결정 대기, 지연·제외된 기준을 드러낸다. 지연 기준은 완료로 간주하지 않는다. 기준 제외나 범위 변경은 권한 있는 승인 이력을 요구한다. |
-| 정책 및 정본 참조 | 적용 정책의 출처와 revision, 관련 정본의 경로·digest를 보존한다. 정본이나 정책 변경으로 영향받는 근거는 다시 판정한다. |
-| custody와 실행 영수증 | 현재 소유 세션, 호스트·런타임·세션 incarnation, 목표 설정·요청 제출·실제 착수·인계 결과를 서로 구별해 기록한다. |
-| 차단·중지 이력 | 원인, 의존 기준·작업, 소유자, 객관적 재개 조건, 해소 근거를 보존한다. 독립 진행 가능한 작업은 계속한다. |
-| revision과 감사 이력 | 승인은 추가 전용 이력으로 남기고 현재 상태는 revision으로 식별한다. 같은 입력의 재시도는 같은 승인·effect를 중복 생성하지 않는다. |
+실행 정책 의미 비교에서 빈 roles map과 생략은 동등하다. 영속 정책·snapshot·custody/effect digest는 원 표현을 유지한다. 잘못 적용된 마지막 정책 갱신은 [실행 정책 감사 복구](policy-refresh-recovery.md)의 공개 `goal policy-recover`로만 정확한 직전 정책을 복원한다. 원 사람 권한·native 계정/설정·현재 goal/단위/대상/출처/기존 custody를 검증하고 원 갱신 행을 보존한 별도 recovery와 supersession을 추가한다. 진행 중 리뷰·효과·전달·종료와 오래되거나 위조된 입력은 거부하며 공유 정책이나 native 소유권을 바꾸지 않는다.
 
-목표 상태는 다음 의미를 갖는다.
+기존 사용자 소유자의 명시적 제공자 인계는 `unit session-handoff`로 수행한다. 실제 승인·정확한 이전/새 native 소유자·원 프로세스와 모든 자손의 정지·현재 전체 대상/출처/원장·새 정책을 반복 검증하고 원 단위 바이트를 보존하며 목표에 handovers 감사 기록과 실행 정책을 원자 추가한다. 기존 adopt/rebind 조건은 유지한다. [계약](session-custody-recovery.md#suspended-existing-owner-handoff), [ADR 0051](adr/0051-suspended-owner-handoff.md). `unit session-start`로 기동한 관리 bootstrap 소유자도 같은 공개 인계·재할당의 이전 custody가 된다. 요청은 정확한 원 native 소유자를 `previousOwner`로 명시하고, 제어면은 그 신원을 bootstrap과 원 session.start intent·결과·제출 결속·기동 snapshot 정책으로 증명한다. 다음 실행 정책은 `goal policy-refresh`가 갱신한 현재 목표 정책 그대로다. 관리 소유자가 띄운 미등록 reviewer는 기존 정지·종료 감사가 현재 대상 digest를 고정하고 다음 시도 인자에 결속한다. [계약](session-custody-recovery.md#managed-bootstrap-owner-transfer), [ADR 0069](adr/0069-managed-owner-provider-transfer.md).
 
-| 상태 | 판정 |
-|---|---|
-| Active | 승인된 기준이나 작업이 남아 있고, 현재 수행 가능한 일이 하나 이상 있다. 일부 작업이 막혀 있어도 독립 작업이 가능하면 Active다. |
-| Blocked | 남은 일이 기술적 복구 또는 하네스 내부 처리를 기다리며, 승인된 독립 작업도 진행할 수 없다. 복구가 끝나면 기존 목표와 작업 기록에서 재개한다. |
-| Stopped | 사용자 결정·외부 입력·권한·인증·한도·승인 또는 사용자의 중지가 있어야 남은 일을 계속할 수 있다. 가짜 후속 세션을 만들지 않고 재개 조건과 필요한 소유자를 보고한다. |
-| Completed | 모든 완료 기준이 유효한 근거로 충족되고, 열려 있거나 지연된 작업·기준·필수 전달이 없다. 완료 판정은 해당 revision과 근거에 결속된다. |
+종료된 임계구역 소유자가 남긴 원 PID marker는 `unit lock recover`로 하나씩 복구한다. 정상 쓰기와 복구가 ledger→unit 순서의 OS guard를 공유하고, 정확한 양쪽 marker/PID의 반복 부재 관찰·원 승인·전체 unit/goal/ledger·legacy writer fencing·미결 효과별 실제 관찰을 검증한다. 원 marker를 내구 archive로 보존한 뒤 해제하며 unit/goal/ledger나 효과 결과는 바꾸지 않는다. 원 효과의 결과는 정상 공개 정합화 경로에서 기록한다. [계약](state-lock-recovery.md), [ADR 0053](adr/0053-explicit-state-lock-recovery.md). 원 Closed review의 기존 delivery 영수증과 원 close intent는 `unit finalize --reconcile-only`로 실행 없이 정합화한다. 실제 원 native close 검증과 불변 packet·전체 record 검증을 유지하고 기존 seq/key의 결과와 close 영수증만 기록한다. [ADR 0054](adr/0054-verification-only-review-finalization.md). 실제 제출된 과거 Closed review의 반환 전달이 미확정이고 양쪽 원 native가 종료된 경우 `unit review-exit-recover`는 정확한 원 전달 intent만 영구 retire하는 감사를 추가한다. 완료·close·미착수·새 verdict를 만들지 않으며 원 unit/goal·기록과 현재 독립 리뷰/수용 조건을 유지한다. [ADR 0055](adr/0055-exited-historical-review-transport.md). 살아 있는 과거 reviewer의 원 recipient만 종료된 경우 별도 `unit review-recipient-recover`가 실제 양쪽 상태와 원 destination/marker 잠금을 검증하고 해당 transport만 retire한다. live sender의 종료·정지·완료를 주장하지 않는다. [ADR 0056](adr/0056-live-reviewer-exited-recipient.md).
 
-목표의 단위 상태는 `Unit Record`에, 전체 기준과 목표 상태는 목표 정본에 기록한다. 단위의 `Accepted`·`Closed`, 호스트의 native 목표 `complete`, tracker의 종료 상태는 각각 독립 사실이며 어느 하나만으로 Forge 목표를 Completed로 만들지 않는다. 기준을 `dropped`로 바꾸거나 승인 범위를 축소하는 것은 기록 편의를 위한 상태 변경이 아니라 사용자 승인 경계다.
+기존 사용자 세션의 현재 목표 단위는 공개 `unit session-adopt`로 등록한다. 정본 단위 파일과 revision·기준 변경·실패·증거·정책을 보존하고 현재 목표 실행정책·대상·출처 있는 허용·실측 native 소유자를 결속한 별도 adoptions 감사 기록을 목표에 추가한다. 등록은 관리 기동이나 task/enforcement 영수증을 뜻하지 않으며 기존 소유권·불확실한 효과·오래된 입력은 거부한다. 독립 리뷰는 별도 검증 세션이고 실제 효과 경계마다 기존 소유자를 재관찰한다. 기존 사용자 세션과 그 같은 세션 후속 소유권은 자동 종료하지 않는다. 같은 native thread의 기존 소유자가 종료 후 재시작하면 공개 `unit session-rebind`가 이전 프로세스 부재·불변 신원·출처 있는 허용·현재 정책/대상/정본과 CAS를 반복 검증하고 원래 등록을 보존하는 rebindings 영수증을 추가한다. 살아 있거나 불명확한 이전 소유자·진행 중 리뷰·불확실한 효과·오래된 입력은 거부한다. 수신자 없이 보존한 Stopped 소유자의 명시적 외부 종료는 공개 `unit stopped-owner-recover`가 실제 권한·native 종료·현재 단위/목표/원장/대상/정책을 검증한 별도 관찰 기록으로 복구한다. 실행 종료 영수증을 만들지 않고 같은 단위의 목표/단위 재개와 다음 관리 기동을 사용한다. 이전 custody는 보존하되 현재 소유자 선택에서 제외하고 새 기동을 선택한다. 공개 계약은 [기존 소유자 복구](session-custody-recovery.md)를 따른다. 살아 있는 원 소유자의 실제 외부 user-domain/defer 차단 해소는 별도의 출처·해소·현재 custody 검증을 갖춘 [retained 외부 재개](retained-owner-resume.md)로 같은 goal/unit을 재개한다. 원 Accepted·리뷰·실패·stop 이력은 보존하고 같은 단위의 필수 게이트 재검증과 정책상 독립 리뷰를 요구하며 종료 관찰이나 새 세션을 합성하지 않는다.
 
-봉인된 단위 결과는 당시 수용·전달의 근거이며 현재 전체 목표의 자동 수용 근거가 아니다. 전체 완료 시 모든 제품 `acceptanceRef` 연결 기준의 현재 소스·설정·명령·도구 버전 fingerprint와 원문 보고서 digest를 검증한다. 후속 작업으로 브랜치 HEAD만 바뀌고 해당 기준의 검증 입력이 같다면 봉인된 과거 결과를 유지할 수 있다. 관련 입력이 바뀌면 실제 검증을 새로 실행한 새 증거를 요구한다. 이전 단위가 이미 Closed여도 변경된 제품 기준의 미검증 상태는 전체 목표 Completed를 막으며, 기존 증거·fingerprint를 현재 입력으로 덮어쓰지 않는다.
+잘못 기록된 adoption과 목표 변경 승인 출처는 공개 `unit session-approval-correct`와 `goal approval-correct`로 원 영수증을 보존한 별도 감사 기록에 정정한다. 실제 사람의 원 대화·오류 문맥, 현재 단위/목표 revision·대상·source·native 소유권을 잠금 아래 반복 검증한다. 완전히 완료된 목표의 Closed 최종 단위는 원 accepted 대상·완료 proof·결과 파일과 별도 검증된 native 처분 이력으로 감사하며 실행이나 소유권을 재개하지 않는다. 정정은 소유권과 목표 의미, 기존 단위·실패·증거·수용·리뷰를 바꾸지 않으며 위조·stale·불명 효과·경합을 거부한다. 원 대화 provenance는 절대 경로의 불변 파일로 받아 문맥 검증 전후에 실제 바이트를 대조한다. [승인 출처 정정](authority-correction.md)에 공개 계약을 정의한다.
 
-관찰·리뷰 `evidenceRef`는 정확한 승인 스냅샷에서 작업을 수행했다는 사실을 증명한다. 원 요청 digest·실제 E0 원장·불변 관찰, 또는 검증된 StageInput·StageOutput·정확한 대상 반영 영수증을 검증하며 이후 승인된 후속 변경은 그 과거 수행 사실을 지우지 않는다. 리뷰 제출·반영 당시에는 live target의 head·내용이 입력과 같아야 하며 이 과거 근거 계약으로 오래된 제출을 허용하지 않는다. 현재 제품 상태의 기준은 `acceptanceRef`와 현재 게이트 입력의 증거를 요구하고 수행 사실로 대체하지 않는다. `fix` 리뷰가 완료돼도 남은 제품 작업이나 미통과 AC가 있으면 목표를 완료하지 않는다. 이 구분과 복구 승인·과거 지적 처리의 근거는 [ADR 0019](adr/0019-authorization-and-evidence-meaning.md)에 있다.
+호스트의 worktree·branch·원격 ref 삭제는 공개 읽기 전용 `unit cleanup-check`의 자격을 요구한다. complete 목표의 Closed 최종 단위, 정확한 최종 소유자 close 결과, 소유자 유지·미해결 효과·열린 리뷰 부재, 최종 소유자 cwd와 같은 worktree, 삭제 대상 밖의 상태 저장소를 잠금 아래 확인하고 결과 digest에 결속한다. 호스트는 각 삭제 직전에 다시 판정해 같은 digest를 요구한다. 병합된 PR이나 프로세스 부재는 자격이 아니다. [호스트 정리 자격](cleanup-eligibility.md).
+
+잘못 기록된 범위 승인 출처는 공개 `unit scope approval-correct`로 원 행을 보존한 별도 감사 기록에 정정한다. 원 사람 지시와 차단 문맥·정확한 현재 단위/대상을 검증하며 운영 메시지나 요청 파일의 자기 신고를 승인으로 취급하지 않는다. 미결속·미전달 Accepted·SelfGated·InReview 단위의 최초 goal 결속은 명시적인 `unit goal-bind` 복구 요청으로만 연결한다. 원 정책·실패·단계·증거·수용·리뷰와 goal 자체를 유지하고 정확한 승인·source·대상·잠금을 확인한다. 결속은 native 소유권을 만들지 않으며 이후 기존 session-adopt와 정상 수용·종료 계약을 따른다. [승인 출처·goal 결속 복구](goal-binding-recovery.md)에 공개 계약을 정의한다.
 
 단위 위치는 `<stateRoot>/units/<unit>/unit.json`이다. 단위별 배타 잠금 안에서 최신 revision 읽기→수정→revision 증가→임시 파일 후 교체한다. 같은 제출 ID는 멱등 처리한다. stage 충돌은 inputDigest·attempt·검증 대상 기준이며 무관 필드 갱신은 최신 값에 병합한다. 소유자 종료를 확인하지 못하면 시간 경과만으로 잠금을 빼앗지 않는다. 큐·카운터·causeRegistry·원장·기동 예약도 자원 잠금으로 직렬화한다.
 
 request는 검증된 요청 텍스트 또는 불변 path·digest 참조와 사용자 입력 출처다. tracker.projected는 최신 투영 성공 여부다. 실패는 `<stateRoot>/projection-queue.ndjson`에 남기며 최종 투영 전에는 Closed가 되지 않는다. 종료 시 제어면은 terminal 의도와 projectionRevision을 먼저 큐에 저장하고 원격 반영 성공 뒤 원 활동 상태에서 Closed로 간다. 그 사이 중단돼도 같은 revision으로 재생하며 새 terminal 의도를 만들지 않는다. task·대화·인계 파일은 단위 상태의 근거가 아니라 투영 또는 입력이다.
 
-### 9.3 Evidence Record (러너가 한 번 생성)
+### 9.2 Evidence Record (러너가 한 번 생성)
 
 | 필드 | 설명 |
 |---|---|
@@ -898,7 +831,7 @@ request는 검증된 요청 텍스트 또는 불변 path·digest 참조와 사�
 
 판정 대기는 통과가 아니다. 커버리지는 유효한 exit 0 증거의 covers 합집합이다. 비결정으로 제외된 게이트는 집계하지 않는다.
 
-### 9.4 Failure Record와 공통 기록
+### 9.3 Failure Record와 공통 기록
 
 ```json
 {
@@ -925,13 +858,11 @@ Failure Record는 `<stateRoot>/units/<unit>/failures/<id>.json`에 불변 기록
 
 | 산출물 | 형식 | 소비자 |
 |---|---|---|
-| 단위 결과 파일 `<stateRoot>/handoff/<slug>-result.md` | 30줄 이내. 인계 완료는 후속 컨텍스트의 수신·착수 확인 뒤에 기록한다. 수신자 없는 전체 목표 완료·중지는 §8.9의 별도 결과를 사용한다 | 이전·다음 세션, 목표 감독기 |
+| 단위 결과 파일 `<stateRoot>/handoff/<slug>-result.md` | 30줄 이내, 같은 세션의 계속 작업은 남은 목표와 다음 행동을 기록하고 실제 세션 종료만 §8.9 마지막 줄을 사용 | 현재 소유자, 다음 세션, 디스패처 |
 | 인계 파일 | 목표·수용 기준·작업관리·결정·변경·검증·남은 일·다음 첫 행동 | 새 세션 |
 | 리뷰 보고 | `이 변경이 하는 일` → 반드시 고침 / 고치는 게 좋음 / 있으면 좋음 → `판정` → `군살` → `확인 못 함` | 사용자, 제어면 |
 | 완료 보고 | 바꾼 것, 실행한 검증과 결과, 마지막 한두 줄에 하지 않은 것·위험 | 사용자 |
 | 진척 보고 | 착수 때 고정한 수용 기준 대비 | 사용자 |
-| 전체 목표 현황 | 목표 revision·상태, 기준별 근거·미충족 사유, 완료·지연·승인 제외 구분, 연결된 단위, 남은 작업, custody, 차단·재개 조건과 다음 승인된 행동 | 사용자, 현재 소유 세션 |
-| 단위 현황 | 단위 상태·범위·수용 기준·단계·검증·리뷰·전달·실패/결정·남은 작업을 원본 기록과 연결 | 사용자, 현재 및 인계받는 소유자 |
 | 제어면 CLI 종료 코드 | 0 성공, 1 단계 실패, 2 사용법·계약 오류, 3 차단(결론 불가), 20 판정 필요, 4 외부 의존 부재 | 스킬, 스크립트 |
 
 CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` 을 낸다. Driver 스킬은 사람용 출력을 가공하지 않고 보여준다.
@@ -943,7 +874,6 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | 모듈 | 책임 |
 |---|---|
 | `unit-state` | Unit Record 읽기·원자 갱신, 전이 검증 |
-| `goal-supervisor` | 지속 목표 실행 소유, 다음 작업 결정, 새 컨텍스트 기동·인수 확인, 모델 턴 종료와 목표 종료 분리, 재시작 복구 |
 | `profile` | kind → 단계 계획 |
 | `policy` | Work Policy 상속 해석 (명시 사용자 변경 > 현재 단위 > 프로젝트 > workspace > global), `goal.class` 권한 판정, 리뷰 정책 해석, `resolve`(부재 판정 포함)·`detect`(읽기 전용 단서 수집)·`set`(초안 검증과 기록) |
 | `classify` | 실패 분류, 서명 생성, 상한 판정 |
@@ -959,9 +889,18 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 
 외부 호출은 adapters 한 곳에 모으고 테스트는 stub 실행 파일로 대체한다. clock·id 값은 결정 모듈의 명시 입력으로 주입하고 저장한다. 순수 모듈이 시각·난수·외부 작업트리 상태를 직접 읽지 않는다. 세션 runner는 `harness.session-adapter/1` 계약, `fix-forward`·`failure-classification-five-way`·`retry-limit`·`ops-e0-only`·`policy-review` 기능, `observe`·`execute`·`verify` 연산을 등록한다. Unit finish는 부작용 전에 등록된 계약을 사용해 현재 소유자와 cwd를 확인하며, 미지원 계약은 종료 코드 4로 거부한다. 외부 개인 정책의 암묵 병합은 없다. 다른 언어가 필요한 검증기(예: 기존 Python 스크립트)는 `GateResult` JSON 을 stdout 으로 내는 외부 게이트로 연결한다. 엔진을 두 언어로 나누지 않는다.
 
+### 영속 생명주기 감시
+
+감시는 목표·단위·현재 custody·정확한 네이티브 수신자에 결속된다. 기계적인 조건 관찰은 모델을 호출하지 않으며 actionable 상태 변화당 한 번만 소유자를 깨운다.
+등록·감시 명령·SessionStart가 실행기를 자동 기동·복구한다. 실행 가능한 감시가 없으면 실행기가 종료한다. OS 서비스 등록이나 사용자의 별도 데몬 기동에 의존하지 않는다.
+intent와 유한 예산을 먼저 영속 기록하고 수신자를 직렬화한다. 불확실한 전송은 관찰만 하며 재전송하지 않는다.
+제출·transport 수락·실제 native turn 시작·결과를 구분한다. Working·대기열·사용자 draft·pause·HOLD·만료·custody 변경·종료 단위는 깨우지 않는다.
+재시작과 수면 후 놓친 회차는 한 회차로 합친다. 살아 있는 실행기 또는 불명확한 PID는 교체하지 않는다.
+정상 handoff/finalization 뒤 해당 수신자의 감시만 제거한다. 공개 계약과 저장·복구 규약은 [영속 생명주기 감시](lifecycle-watch.md)가 정의한다.
+
 ## 12. 적합성 목록 (수용 기준)
 
-이 목록이 구현 갭 판정의 기준이다. 각 항목은 검증 방식이 있고, 통과·실패·미검증을 스크립트나 독립 리뷰로 가린다. 목록의 기계적 형식·ID 검사는 중복과 누락을 찾는 보조 수단이며, 사용자 흐름·정책·상태 정의 사이의 의미적 일관성을 증명하지 않는다. 그 일관성은 정본 전체를 기준으로 검토한다.
+이 목록이 구현 갭 판정의 기준이다. 각 항목은 검증 방식이 있고, 통과·실패·미검증을 스크립트나 독립 리뷰로 가린다.
 
 검증 방식: `T` 테스트, `S` 정적 검사(grep·스키마), `R` 독립 리뷰, `L` 실제 실행 관찰.
 
@@ -972,7 +911,7 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | H-ST-02 | Unit Record 갱신은 원자적이며 동시 단위 간 서로의 키를 보존한다 | T |
 | H-ST-03 | 허용되지 않은 전이는 거부되고 이유가 기록된다 | T |
 | H-ST-04 | 작업관리 도구 상태가 Unit Record 와 다르면 Unit Record 기준으로 동기화된다 | T |
-| H-ST-05 | `Accepted`·`Delivering`·`Delivered`에서 단위 head·내용이 바뀌면(동일 트리 전달 commit의 SHA 결속 제외) `SelfGated` 로 전이되고, 재수용 없이는 push·merge 가 수행되지 않는다. 기동 전에 봉인된 이전 단위는 후속 작업의 checkout 변경 대신 정확한 봉인으로 종료를 검증한다 | T |
+| H-ST-05 | `Accepted`·`Delivering`·`Delivered`에서 단위 head·내용이 바뀌면(동일 트리 전달 commit의 SHA 결속 제외) `SelfGated` 로 전이되고, 재수용 없이는 push·merge 가 수행되지 않는다 | T |
 | H-ST-06 | `Blocked`·`Stopped` 에서의 재개는 `blockedFrom` 또는 `stoppedFrom`으로 가며 구현 단계로 고정되지 않는다 | T |
 | H-ST-07 | Process Profile 이 고른 상태 부분집합 밖의 전이는 거부되고, 부분집합 안의 경로(`ops`: Scoped→Closed, `review`: [*]→InReview→Closed)는 허용된다 | T |
 | H-ST-08 | `review` kind 단위의 `findings`·`verdict` 는 대상 단위 X 의 Unit Record 에 쓰이고, 계약 검사는 X 의 필드를 기준으로 한다 | T |
@@ -986,7 +925,7 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | H-CT-06 | `status: done` 과 비어 있지 않은 `openDecisions` 는 함께 올 수 있고, `needs-decision` 은 단계를 끝내지 않는다 | T |
 | H-CT-07 | `review.by: user` 일 때 사람의 판정은 `unit stage submit … --by user` 로만 들어오고 같은 StageOutput 스키마를 따른다 | T |
 | H-CT-08 | `diagnosis` Finding 의 `classification` 이 "불명" 실패의 `class` 를 확정하고, 그 전에는 재시도·해결 세션이 열리지 않는다 | T |
-| H-CT-09 | review의 verdict·reviewedHead가 필수다. 이번 제출의 미해결 must-fix+ship·오래된 대상은 거부한다. 과거 must-fix는 새 ship을 보존하고 명시적 해소 전 Accepted를 차단한다. should-fix만 있으면 fix는 Implementing이며 ship은 나머지 수용 조건도 충족해야 Accepted다 | T |
+| H-CT-09 | review의 verdict·reviewedHead가 필수다. must-fix+ship·오래된 대상은 거부한다. should-fix만 있으면 fix는 Implementing, ship은 Accepted다 | T |
 | H-CT-10 | stage는 §7.3 열거값만 허용하며 상태 이름을 CLI·파일·Failure Record의 stage로 쓰면 거부한다 | T |
 | H-CT-11 | reads가 input.data로 운반되고 root-cause는 실패 시점 초기값·실패·diff를 받는다. implement의 내용 변경은 허용하고 review의 대상 변경은 거부한다 | T |
 | H-ST-11 | 전달 중 실패는 Delivered로 진행하지 않는다. 사용자 영역은 Stopped, 기술 장애는 Blocked, 제품 수정은 Implementing이다 | T |
@@ -1005,6 +944,7 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | H-PO-03 | 부작용 수행 여부는 §5.3 매트릭스와 `authority.allow/deny` 로만 결정된다 (사용자 명시 지시가 최우선) | T |
 | H-PO-04 | 대상 제품이 소유하지 않은 자원, 비밀 기록·노출, 계정 규칙 금지 명령은 `goal.class` 와 무관하게 실행되지 않는다 | T |
 | H-PO-05 | `retry.maxPerSignature`, `retry.maxResolver` 는 정책으로 바뀌고 범위(1–5) 밖 값은 거부된다 | T |
+| H-PO-05a | `retry.onExhaustion`은 상속 출처와 명시적 확인을 보존하며 생략하면 기존 상한 중단을 적용한다 | T |
 | H-PO-06 | `review.mode` 가 `none` 이면 리뷰 단계가 열리지 않고, `conditional` 이면 트리거가 참일 때만, `required` 이면 항상 열린다. `out-of-scope` 트리거는 해소된 `scope-guard` Finding 이력에도 참이다 | T |
 | H-PO-07 | 리뷰 주체는 `review.by` 가 `user` 가 아니면 사람을 요구하지 않는다 | T |
 | H-PO-08 | 추론으로 정한 결정은 `assumptions` 에 근거와 함께 기록되고 사용자 질문을 만들지 않는다 | T |
@@ -1034,21 +974,27 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | H-EV-04 | 같은 fingerprint의 두 유효 실행(product 실패·정상 완료)이 다른 결과를 내면 비결정 게이트로 분류되고 그 통과 증거는 커버리지·수용 근거에서 제외된다 | T |
 | H-EV-04a | `evidence rerun --gate <id>` 는 통과 증거를 독립 재실행하고 결과를 기존 증거와 비교해 기록한다 | T |
 | H-EV-05 | 구현 세션의 자기 선언은 `Accepted` 근거가 되지 않는다. 근거는 게이트 증거 + AC 커버리지이며 필요시 같은 대상 ship 판정도 요구한다 | T |
-| H-EV-06 | Accepted는 head·내용 fingerprint에 묶인다. 동일 트리 전달 commit의 SHA 결속 외 수용 대상 변경은 무효다. 인계 전 봉인된 과거 수용 대상과 후속 작업의 현재 checkout은 구분하며 전체 목표 완료는 현재 관련 입력의 유효한 증거를 요구한다 | T |
-| H-EV-07 | 변경이 있는 kind(`chore`·`impl`·`impl-risk`·`design`)에서 `deferred`·`dropped` 가 아닌 수용 기준마다 통과한 증거의 `covers` 가 연결되지 않으면 `Accepted` 로 전이되지 않는다. `ops`·`review` 는 대상이 아니다 | T |
+| H-EV-06 | Accepted는 head·내용 fingerprint에 묶인다. 동일 트리 전달 commit의 SHA 결속 외 head·내용 변경은 무효다 | T |
+| H-EV-07 | 변경이 있는 kind(`chore`·`impl`·`impl-risk`·`design`)의 활성 제품·산출물 기준마다 통과한 증거의 `covers`가 연결돼야 Accepted가 된다. 기본 검증 방식은 제품·산출물 게이트이며, 검증된 정정 영수증이 있는 운영 관찰·전달 의무만 각 검증 시점의 계약을 따른다. `ops`·`review`는 대상이 아니다 | T |
 | H-EV-08 | 테스트 covers는 성공한 개별 테스트 이름에서만 추출하고 skip·todo·실패·주석은 제외하며, 비테스트 covers는 성공한 검증 결과로 연결한다. 보고서 부재·파싱 실패는 커버리지 실패이고, 스킬의 `coverage` 제안은 집계에 쓰이지 않는다 | T |
+| H-EV-10 | 동일 단위 검증 정정은 정확한 원문·출처·대상·사용자 승인과 독립 제공자 검증에 결속되고 기존 요구·증거·실패·리뷰 의무·재시도 정책을 보존한다. 위조·stale·경합·불확실한 효과는 정본을 바꾸지 않는다 | T |
+| H-EV-11 | 운영 관찰은 수용·전달에서 재검증하며 테스트 covers로 집계하지 않는다. 제품 기준 누락과 필수 게이트 실패는 정정 뒤에도 수용을 막는다 | T |
+| H-EV-12 | 엔진 소유 의무는 엔진 정책·실행 수준으로, 외부 소유 의무는 delivery:none을 유지하며 실제 완료 경계의 수용 대상 결속 원격 증거로 강제한다. 외부 증거 누락·위조·stale이면 finish/finalize/close/완료 투영이 거부되며 제품 수용은 외부 PR 전에 가능하다 | T |
+| H-EV-14 | 명시적으로 설정한 macOS 중첩 격리 자체 검증은 입력 사본·선언 출력·조상 도구/원본 경계를 보존하는 형제 native sandbox로 실행하며 실제 종료 상태·보고서와 기존 실패 증거를 유지한다. 격리 약화·호스트 대체·실패 테스트 제외는 허용하지 않는다 | T |
+| H-EV-13 | 실제 사용자 범위 축소는 동일 단위의 정확한 기준·source·대상·승인 지시에 결속된 drop으로만 기록한다. 원문/이력 보존, stale 증거·리뷰 무효화·범위 epoch 경합 방어를 유지하고, 제외 기준이 남은 목표는 완료하지 않는다 | T |
 | **실패 처리** | | |
 | H-FL-01 | 모든 실패는 제품·하네스·환경·사용자 영역·불명 중 하나로 분류된다 | T |
 | H-FL-02 | 표시 서명은 분류 + causeKey, 예산 키는 실패 지점 + 요지다. 재분류에서도 예산을 유지하고 태스크 이름·ID는 제외한다 | T |
 | H-FL-03 | 같은 서명의 재시도는 방법 이름을 가로질러 `retry.maxPerSignature` 를 넘지 않는다. 원 시도는 세지 않고, 상한+1 번째 발생에서 중단 보고가 생성된다 | T |
 | H-FL-03a | `retry.maxPerSignature` 가 2 이상이면 2 번째 발생에서 재시도 전에 `root-cause` 진단이 실행되고, 1 이면 2 번째 발생이 곧 상한이라 진단 없이 보고한다. 구현 스킬의 `needs-diagnosis` 요청은 재시도 횟수를 소비하지 않는다 | T |
+| H-FL-03b | 명시된 제품 게이트 복구는 같은 단위에서 현 실패의 진단과 수정된 입력을 검증하고 실패·정책·진단·재검증 영수증을 보존한다. 무진전·이전 입력·불확정 효과는 다음 시도를 막는다 | T |
 | H-FL-04 | 하네스·환경 실패는 제품 진척으로 기록되지 않는다 | T |
 | H-FL-04a | 세션 종료·컨텍스트 압축·`/clear` 는 실패로 분류되지 않고 서명·상한·해결 세션 대상이 아니다 | T |
 | H-FL-05 | 상한 도달 시 서명·재현·진단·시도 이력·재개 조건이 한 번 보고되고 독립 작업은 계속된다 | T |
 | H-FL-06 | 제어면은 과거로 되돌리는 Git 명령을 실행하지 않는다 | S |
 | H-FL-07 | `--no-verify`, 게이트 disable·bypass 는 어떤 경로로도 실행되지 않는다 | S |
 | H-FL-09 | 동일 causeKey의 R은 깊이1·단일 활성 예약·maxResolver 상한을 원자적으로 강제한다. 외부 지시로 상한을 해제하지 않는다 | T |
-| H-FL-10 | Blocked는 단위 종료 문구를 내지 않고 목표 감독기가 복구 후 원 작업을 재개한다 | T/L |
+| H-FL-10 | Blocked는 종료 문구를 내지 않고 복구 후 같은 세션이 원 작업을 재개한다 | T |
 | H-FL-08 | 인증·한도·권한·사용자 결정 실패에는 해결 세션이 만들어지지 않는다 | T |
 | **체크포인트·원장** | | |
 | H-CP-01 | 단계 시작마다 작업트리·실제 인덱스를 바꾸지 않는 체크포인트 ref 가 생성된다 | T |
@@ -1058,6 +1004,7 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | H-CP-04 | 하네스는 체크포인트 ref 를 삭제하지 않는다 (`checkpoint.retain` 기본 `keep`) | T |
 | H-CP-05 | `.gitignore` 대상과 `checkpoint.exclude` 패턴은 체크포인트 객체에 들어가지 않는다 | T |
 | H-CP-06 | `isolation: shared` 에서 다른 활성 단위의 변경 경로는 이 단위에 귀속되지 않고, 같은 경로를 두 단위가 바꾸면 양쪽에 `shared-path` Finding 이 생긴다 | T |
+| H-CP-07 | 완료된 구현 시도 뒤 더 최신의 공개 reopen이 있으면 기존 stage restart가 정확한 시도·입력·기존 체크포인트·현재 후손 HEAD를 Git 잠금 아래 검증해 다음 시도에 결속한다. 이전 완료·리뷰·실패·orphan 입력을 보존하고 새 수용을 만들지 않는다 | T |
 | H-LG-01 | E2 이상 부작용은 수행 전 intent, 수행 후 result 가 `<stateRoot>/units/<unit>/ledger.ndjson` 에 기록된다. Implementing 스킬은 unit effect로 요청만 하고 제어면이 등급·키·실행·기록을 소유하며, 권한이 거부되면(종료 코드 3) 수행하지 않는다 | T |
 | H-LG-02 | 같은 `key` 의 부작용은 중복 수행되지 않는다 | T |
 | H-LG-03 | result 없는 항목은 재시도 없이 조사 후 확정된다 | T |
@@ -1068,13 +1015,12 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | **전달·인계** | | |
 | H-DL-01 | delivery 수준(none/commit/push/PR/merge)이 정책 값을 넘어 실행되지 않는다 | T |
 | H-DL-02 | 머지는 `Accepted` 가 고정한 head 에서만 수행된다 | T |
-| H-DL-03 | 단위마다 승인된 다음 작업을 새 컨텍스트에 인계하고, 정확한 목표·패킷 수신·실제 착수 확인 뒤에만 이전 컨텍스트가 단위 종료를 출력한다 | T/L |
-| H-DL-04 | 결과 파일은 30줄 이내이며, 단위 종료·인계 완료는 후속 컨텍스트의 실제 인수 확인 뒤에만 출력하고 전체 목표 완료와 구분한다 | T |
+| H-DL-03 | 같은 범위·권한·책임의 승인된 다음 작업은 같은 세션에서 이어가고, 범위·권한·독립 리뷰 책임이 바뀔 때 검증된 인계를 수행한다 | L |
+| H-DL-04 | 결과 파일은 30줄 이내이고 실제 세션 종료 시에만 §8.9의 마지막 줄을 쓰며 같은 세션의 다음 작업을 전체 목표 완료로 보고하지 않는다 | T |
 | H-DL-06 | 동일 검증 트리의 전달 commit은 SHA를 결속하고 내용 변경은 재수용한다. target merge SHA는 단위 head 변경이 아니다 | T |
 | H-DL-07 | merged·closed PR은 새 전달에 재사용하지 않으며 새 head 전달은 새 키를 쓴다 | T |
 | H-DL-08 | 입력 제출과 실제 착수는 정확한 native request·실행 항목·packet·worker incarnation으로 결속하며 큐 대기는 성공이 아니다 | T/L |
-| H-DL-09 | 기존 owner로 결과를 전달하며 별도 생존 프로세스가 원장 intent·정확한 worker 신원·사후 소멸 관찰을 확인한 뒤에만 세션을 종료 완료한다 | T/L |
-| H-DL-10 | 후속 컨텍스트 기동 전 이전 단위의 현재 수용·게이트·리뷰·전달을 검증하고 불변 결과를 봉인한다. 후속 작업이 같은 checkout의 HEAD·파일을 변경한 뒤 정확한 수신·착수가 관찰되어도 이전 단위는 그 봉인으로 닫히며, 수신 전 종료하거나 후속 변경으로 봉인을 다시 만들지 않는다. 봉인·release 변조는 종료를 거부한다 | T/L |
+| H-DL-09 | 기존 owner로 결과를 전달하며 별도 생존 프로세스가 원장 intent·정확한 worker 신원·사후 소멸 관찰을 확인한 뒤에만 세션을 종료 완료한다. 소유자 프로세스 트리·단말 안의 finalize는 close intent 없이 대기로 끝나고 분리된 finalizer에 종료를 넘긴다 | T/L |
 | H-DL-05 | 리뷰 없는 수용(`basis: gates`)으로 머지할 때는 `review.mode` 가 `none` 이거나 트리거가 거짓이었음이 Unit Record 에 기록되어 있다 | T |
 | H-EV-09 | 환경·하네스·사용자 영역·불명 실패 후 같은 fingerprint 정상 통과를 비결정으로 분류하지 않는다 | T |
 | H-BD-05 | clock·id stub의 동일 입력은 동일 출력이며 결정 모듈이 시각·난수를 직접 읽지 않는다 | T/S |
@@ -1094,21 +1040,24 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | H-GO-02 | cmux·Orca의 Codex·Claude 관리 세션은 native 목표를 설정하고 정확한 목표의 active 또는 착수 이후 complete 상태·입력·착수를 확인한다. complete 상태만으로 착수를 인정하지 않는다. 일반 프롬프트, 붙여넣기, 큐 수락만으로 성공하지 않는다 | T/L |
 | H-GO-03 | 모델·effort·계정은 현재 정책과 작업 성격으로 세션 시작 시 선택하고 코드에 가용 모델 목록을 고정하지 않는다 | T/L |
 | H-GO-04 | 목표·단위·인계·요청·effect·세션 신원은 결속되고 불확실한 결과는 같은 intent를 재관찰하며 중복 기동하지 않는다 | T/L |
-| H-GO-05 | 자동 압축·계획 조정·구현·검증 전환은 단위 경계가 아니며, 승인된 다음 작업이 남은 단위 종료 시에는 새 컨텍스트로 검증된 인계를 수행한다 | T/L |
+| H-GO-14 | 실행 정책 변경 뒤 원 snapshot·계정으로 기동 영수증을 검증하며, 공개 복구는 정확한 승인과 원 수신자 종료·대기 작업 취소·실제 미착수 증명에만 같은 단위의 다음 불변 attempt를 예약한다. 실행 정책이 같은 경우에는 서로 다른 실제 제공자 수정 전후 코드 digest와 동일 provenance 증명을 신뢰된 제공자가 추가 검증한다. 원 이력과 실패를 보존하고 폐기 key·동시 기동·정책 변경 경합을 차단한다 | T |
+| H-GO-18 | 명시적으로 외부 종료된 retained Stopped 소유자는 출처 있는 권한·native surface/process 부재·현재 단위/목표/원장/대상/정책/중단 패킷을 반복 검증한 공개 관찰 기록으로 복구한다. 검증된 terminal non-start 정리 관찰로 미착수 리뷰의 복구 순환을 해소하고, 원 이력과 custody를 보존하고 같은 단위의 재개·다음 실제 소유권을 결속하며 무권한·오래된 입력·불확실 효과·살아 있거나 모호한 owner·경합을 거부하고 정확한 재호출은 중복 효과를 내지 않는다 | T |
+| H-GO-17 | 빈 roles map과 생략을 같은 실행 정책으로 비교하되 실제 설정 차이·원 custody/effect digest를 보존한다. 잘못 적용된 마지막 정책 갱신은 원 권한·현재 목표/단위/대상/출처/native custody가 검증된 공개 추가 전용 복구로만 직전 정책을 복원한다. 원 이력·실패·증거·효과를 보존하고 오래된 입력·위조·무권한·리뷰/기동 경합·모호한 재호출을 거부한다 | T |
+| H-GO-16 | 실행 중인 Codex 수신자에게 결과를 native queue로 전달할 때 원 intent의 영속 submission·confirmation 경계, 동일 수신자·thread·패킷 검증 및 실제 읽기 영수증을 유지한다. Stop 훅은 검증된 delivered continuation의 현재 owner 단위를 추적하며 정확히 결속된 원 수신 대기 리뷰의 native 턴 경계를 허용하되 수신·완료·종료 영수증으로 간주하지 않는다. 불확실한 전송은 반복하지 않는다 | T |
+| H-GO-21 | 호스트 자원 삭제는 complete 목표의 Closed 최종 단위·정확한 최종 소유자 close·유지/미해결 효과/열린 리뷰 부재·정확한 repo/branch/worktree·삭제 대상 밖 증거를 잠금 아래 결속한 공개 읽기 전용 자격과 삭제 직전 같은 digest 재판정만 허용한다. InReview·활성 목표·오래된 revision·인자 누락·비관리 작업은 거부하고 정본을 바꾸지 않는다 | T |
+| H-GO-20 | 출처 있는 명시적 제공자 인계와 별도 관찰된 원 소유자 종료 복구는 원 단위·증거·정책/custody 이력을 보존하고 정확한 원 프로세스/자손 정지 또는 독립된 종료/부재 fence와 새 native 소유자·현재 전체 대상/출처/원장·실제 계정/정책을 반복 검증해 별도 감사 기록으로만 수행한다. 실제 작업한 미등록 reviewer는 미착수를 주장하지 않고 원 시작을 보존한 공개 정지 복구로 같은 단위의 다음 시도를 예약하며 필수 독립 리뷰를 다시 수행한다. 관리 bootstrap 소유자는 원 기동 영수증으로 증명한 정확한 native 신원과 갱신된 목표 정책으로 같은 공개 인계를 사용한다. stale/replay/경합/실행 중 효과와 신원 불일치는 거부한다 | T/L |
+| H-GO-19 | 초기 scope 제출은 구현 전에 원 목표 기준과 AC의 정확한 결속을 검사한다. 수용된 원 단위의 문구 불일치는 출처·현재 대상·전체 의무·native 소유권을 검증한 공개 동일 단위 명확화로만 매핑하며 목표·AC·외부 전달·게이트·리뷰·실패·재시도·정책을 보존한다. 무권한·오래된 입력·위조·충돌·불확실 효과를 거부하고 원자적 감사 기록과 실제 크래시 후 동일 요청 재실행을 보장한다. 살아 있는 retained Stopped-from-Accepted 소유자는 별도의 출처 기반 결속 전용 재개 권한·불변 stop/실패 패킷·같은 native 신원·변경 없는 수용 입력을 검증한 goal/unit resume으로 같은 단위를 계속하며 종료 관찰·새 세션을 합성하지 않는다 | T/L |
+| H-GO-15 | 잘못된 범위·adoption·목표 변경 승인 출처와 수용된 미결속 단위는 원 사람 지시·단위/goal/대상 결속을 검증한 공개 감사 복구만 허용한다. 원 이력을 수정하거나 native 소유권·성공 영수증을 만들어 권한을 얻지 않는다 | T |
+| H-GO-05 | 자동 압축·계획 조정·검증 전환은 세션을 나누지 않고, 실제 책임 경계에서만 검증된 인계를 수행한다 | T/L |
 | H-GO-06 | 완료·차단·리뷰 반환은 각각 단일 목적 스킬과 스크립트로 처리한다. 실제 이전에만 수신을 확인하고 수신자 없는 완료·차단은 사용자 보고와 재개 조건을 보존하며 허용된 worker 종료만 정확히 확인한다 | T/L |
 | H-GO-07 | 호스트의 중단·목표 제어·훅 신뢰를 우회하지 않고 미검증 강제 상태를 성공으로 보고하지 않는다 | T/L |
+| H-GO-22 | 관리 Codex 작업자는 필수 플러그인 훅이 trusted/managed로 관측된 뒤에만 기동하고, 미충족이면 시작 intent 없이 원인과 함께 거부한다. 관측한 key·hash를 시작 intent에 결속하며 같은 hash일 때만 강제를 인정하고, 기동 뒤 변경과 사전 관측 없는 기존 시작은 미검증이다 | T |
+| H-GO-10 | startup trust 전 기동이 불확실해진 기존 reviewer는 원 intent·수신자를 보존해 검증된 native 부재·빈 Ready에서만 복구한다. Codex 0.167.0과 0.167.1의 첫 입력 전 lazy rollout은 별도 unmaterialized 관찰로 원 managed 기동·동일 native 신원·미제출 원장·실제 queue/goal 부재·전체 fresh Ready 화면을 결합하며 일반 조회 실패를 empty로 취급하지 않는다. 최초 입력 전 원장 제출 경계를 동기화하고 crash·동시 재검증·이력 지연 후 중복 입력하지 않는다 | T |
+| H-GO-13 | 기존 미전송 Codex 결과 전달은 같은 intent에서 전체 native 이력·queue 내 해당 참조의 부재와 정확한 수신자/composer를 검증하고 paste 전 submission·Return 전 confirmation을 동기 기록한다. 경계 뒤 신원·패킷·전체 draft를 재검사하며 불확실한 paste·소비된 Return을 반복하지 않는다. 실제 활동·결과 패킷 읽기 없이 전달 완료를 만들지 않는다 | T |
+| H-GO-11 | native goal의 첫 인자가 실제 정착한 뒤 나머지를 입력해 slash 메뉴 손실을 막는다. 원 intent의 사전 Return 실패·동일 native/패킷·전체 Ready draft·실제 goal/queue 부재를 검증한 경우에만 정확한 pending 원문을 재입력 없이 진행하거나, 고정된 첫 burst 슬래시 소실 패턴을 별도 영속 정정 경계로 원문 복구한다. Return은 별도 영속 경계 후 한 번만 수행하고 손상·외래·잘린 draft를 정상으로 간주하지 않는다 | T |
+| H-GO-12 | native draft 정정은 실제 키 모드의 바이트 계약과 pinned 전체-buffer 취소 계약을 검증한 입력을 한 번만 전송하고 다중 논리줄·빈 줄 전체 empty를 관찰한다. 구 named-key 실패는 원 edit marker를 보존한 한 번의 별도 recovery-clear 경계로만 진행하며 새 경로의 queued·unknown·실패를 재전송하지 않는다 | T |
+| H-GO-09 | 제출된 InReview를 포함한 기존 사용자 세션은 같은 단위·이력·정책을 보존한 출처 기반 감사 등록으로 복구하고, 별도 검증 리뷰·동시성·재호출·native 신원 경계를 유지하며 자동 종료하지 않는다 | T/L |
 | H-GO-08 | 목표 저장 도중 프로세스가 종료돼도 잠금과 revision이 안전하게 복구되며 동시 소유나 데이터 손실이 없다 | T/L |
-| H-GO-09 | 목표는 목적·사용자 승인·전체 완료 기준·승인 범위·남은 작업·정책 및 정본 revision·custody·차단 이력을 보존하고, Unit Record의 `goal.class` 와 구분된다 | T/L |
-| H-GO-10 | 목표 상태는 §9.2 의미를 따르며 독립 진행 가능한 작업이 있으면 일부 차단만으로 목표를 Blocked 또는 Stopped로 만들지 않는다 | T/L |
-| H-GO-11 | 전체 목표 Completed는 모든 기준의 유효한 근거, 남은 작업 부재, 필수 전달 완료를 확인하고 목표 revision에 결속한다. 단위 Closed나 호스트·tracker 종료만으로 추론하지 않는다 | T/L |
-| H-GO-12 | 기준 지연·제외 또는 승인 범위 축소는 완료로 계산되지 않으며, 승인된 변경 이력과 영향받는 근거의 재판정을 요구한다 | T/L |
-| H-GO-13 | 목표 현황 보고는 목표 revision·기준별 근거·미충족 이유·남은 일·custody·차단과 재개 조건·다음 승인 행동을 구분해 보여준다 | T/L |
-| H-GO-14 | 지속 목표 감독기는 모델 턴과 별도로 실행되며, 단위 완료 시 승인된 다음 작업의 컨텍스트를 자동 기동한다. 인수 확인 전에는 단위 종료 최종 응답을 사용자에게 내보내거나 이전 컨텍스트를 종료하지 않는다 | T/L |
-| H-GO-15 | 모델이 단위 종료 문구만 내거나 인계 단계를 호출하지 않아도 감독기는 호스트의 턴 종료를 관찰하고, 완료되지 않은 목표를 종료하지 않고 계속하거나 명시적 Blocked/Stopped 사유를 기록한다 | T/L |
-| H-GO-16 | 감독기 프로세스가 중단·재시작되면 목표 revision과 기존 launch intent를 재관찰해 진행하며, 이중 기동·단위 종료 선출력을 만들지 않는다 | T/L |
-| H-GO-17 | 봉인된 이전 단위가 닫힌 뒤 후속 작업이 그 제품 acceptanceRef 기준의 검증 입력을 바꾸면 전체 목표 완료를 거부한다. 현재 소스·설정·명령·도구 버전과 보고서 무결성을 확인하고 변경 입력의 실제 새 검증 증거를 요구하며 기존 evidence·fingerprint는 바꾸지 않는다 | T/L |
-| H-GO-18 | 목표 기준은 작업 종류에 맞는 acceptanceRef·observation·review 중 하나에 명시적으로 결속한다. ops·review는 profileCompletion을 봉인하고 정확한 후속 수신·착수 또는 전체 목표 완료 후에만 닫으며 가짜 Accepted·Delivered·게이트 coverage를 만들지 않는다 | T/L |
-| H-GO-19 | ops 관찰은 승인 파일 목록·digest와 실제 E0 읽기 원장·불변 산출물을 검증하고 읽기 당시 경로·심볼릭 링크·바이트 불일치를 거부한다. review는 제출·반영 당시 정확한 대상과 불변 입력/출력·영수증을 검증한다. 이후 승인된 후속 변경은 이 과거 수행 사실을 무효화하지 않으며, 수행 근거는 현재 제품 수용·AC 통과를 대체하지 않는다 | T/L |
 | H-RT-01 | Codex와 Claude의 호스트별 플러그인 루트·계정 환경을 사용하고 기본 계정과 명시 계정이 혼동되지 않는다 | T/L |
 | H-RT-02 | Orca 제목 변경과 화면 탭 없는 live terminal도 native 신원·cwd·요청·실제 착수로 재관찰하며 다른 세션을 종료하지 않는다 | T/L |
 | H-RT-03 | cmux 입력은 기존 초안·modal·불안정 화면을 보호하고 정확한 명령 제출·native 목표·착수·인계 읽기를 별도로 검증한다 | T/L |
@@ -1117,9 +1066,17 @@ CLI 는 사람용 출력의 마지막 줄에 기계용 한 줄 `RESULT {json}` �
 | H-AP-03 | 변조된 상태·커버리지·다른 적용 여부·누락 또는 위조된 구성은 재사용·수용하지 않는다 | T |
 | H-AP-04 | 검사 실행 전후와 수용 직전의 모든 입력을 확인하고 실행 도중 변경·복원된 내용도 유효한 증거로 삼지 않는다 | T |
 | H-GC-01 | 사용자 승인 정책 변경은 진행 중인 단위에 공개적으로 적용할 수 있고 기존 결정·증거·효과·소유권을 보존하며 변경된 수용 대상을 재검증한다 | T |
+| H-GC-02 | 마지막 delivery 정책의 잘못된 승인 출처는 원 행을 보존한 공개 정정으로만 재검증하며, 현재 대상·실제 사람 권한·잠금·미해결 효과를 확인하고 정책 값·수용·게이트·리뷰를 바꾸지 않는다 | T |
 | H-SC-01 | 디렉터리 경로는 그 하위만 포함하고 비슷한 이름의 형제 경로나 상위 탈출을 포함하지 않는다 | T |
 | H-DG-01 | 발견된 사용자 관리 플러그인 결함은 원인 서명별 정본 이슈와 원본 수정·검증·필수 리뷰·공식 설치 확인을 거쳐 기존 작업에서 재개한다 | T/L |
-| H-DG-02 | 목표·작업 단위·세션 전이는 Forge의 공개 계약과 호스트가 지원하는 목표·세션 기능으로 수행되며 외부 제품 전용 설계나 구현에 의존하지 않는다 | S/T |
+| H-DG-02 | 프로젝트 정본과 배포 산출물은 별도 제품의 Studio Kit App 설계와 그 전용 구현에 의존하지 않는다 | S/T |
+
+| H-WT-01 | 감시는 목표·단위·custody·정확한 수신자와 유한 예산·만료에 결속되고 stale/종료 수신자를 깨우지 않는다 | T |
+| H-WT-02 | 등록·공개 명령·SessionStart가 실행기를 자동 복구하며 단일 실행기와 유휴 자동 종료를 보장한다 | T |
+| H-WT-03 | 기계적 관찰은 모델 없이 실행되고 actionable 상태 변화당 한 번만 유휴·빈 composer 수신자를 깨운다 | T |
+| H-WT-04 | intent·예산 선기록과 수신자 직렬화, uncertain 관찰 전용 정합화, 단계별 native 영수증을 보존한다 | T |
+| H-WT-05 | pause/HOLD·pending은 재시작 후 유지되고 놓친 회차는 병합되며 finalization 뒤 해당 수신자만 정리한다 | T |
+| H-WT-06 | 별도 플러그인·OS 서비스 없이 native Codex queue로 전달하고 외부 감시와 중복 소유를 거부한다 | T |
 
 ## 13. 정책 기본값 요약
 

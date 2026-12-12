@@ -1,69 +1,56 @@
+import { runWatchCli } from './lifecycle-watch-cli.mjs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { mkdir } from 'node:fs/promises';
 import { createAdapters } from './adapters.mjs';
 import { formatCliResult } from './report.mjs';
-import { getStateRoot, parseUnitArgs, runUnitCli } from './unit-driver.mjs';
-import { createUnitStateStore } from './unit-state.mjs';
-import { launchSessionFinalization } from './session-finalization.mjs';
+import { parseUnitArgs, runUnitCli } from './unit-driver.mjs';
 
-const operations = { git: ['inspectUnit'], gates: ['describe'], tracker: ['read', 'project'], effect: ['execute', 'verify'] };
+const operations = { git: ['inspectUnit'], gates: ['describe'], tracker: ['read', 'project'], effect: ['execute', 'verify'], checkpoint: ['createCheckpoint', 'inspectChanges'] };
 
-export function validateRuntimeProviders(providers) {
-  if (!providers || typeof providers !== 'object' || Array.isArray(providers)
-    || Object.keys(providers).some(key => !['git', 'gates', 'tracker', 'sessionRunner', 'repository', 'provider', 'effect', 'effectContext'].includes(key))) {
-    throw new TypeError('runtime providers may register only git, gates, tracker, sessionRunner, repository, provider, effect, and effectContext');
-  }
-  if ((providers.effect !== undefined || providers.effectContext !== undefined)
-    && (!providers.effect || typeof providers.effectContext !== 'function')) {
-    throw new TypeError('runtime effect and effectContext must be registered together');
-  }
-  for (const [name, methods] of Object.entries(operations)) {
-    if (providers[name] !== undefined && !methods.every(method => typeof providers[name]?.[method] === 'function')) {
-      throw new TypeError(`runtime ${name} provider requires ${methods.join(', ')}`);
-    }
-  }
-  if (providers.provider !== undefined && typeof providers.provider?.verifyUserInput !== 'function') {
-    throw new TypeError('runtime provider requires verifyUserInput');
-  }
-  return providers;
-}
-
-export async function runPublicUnitCli(argv, { cwd = process.cwd(), contractsDir, finalizationPlanDigest } = {}) {
+export async function runPublicUnitCli(argv, { cwd = process.cwd(), contractsDir } = {}) {
   try {
     const { options, positional } = parseUnitArgs(argv);
+    if (positional[0] === 'unit' && positional[1] === 'watch') return await runWatchCli({positional,options,cwd});
     const core = createAdapters({ repositoryRoot: cwd });
     let providers = {};
     if (options.adapters) {
       const module = await import(pathToFileURL(path.resolve(cwd, options.adapters)).href);
       if (typeof module.createRuntimeAdapters !== 'function') throw new TypeError('adapter module must export createRuntimeAdapters');
-      providers = validateRuntimeProviders(await module.createRuntimeAdapters({ cwd, adapters: core }));
+      providers = await module.createRuntimeAdapters({ cwd, adapters: core, options, argv });
+      if (!providers || typeof providers !== 'object' || Array.isArray(providers)
+        || Object.keys(providers).some(key => !['git', 'gates', 'tracker', 'sessionRunner', 'repository', 'provider', 'effect', 'effectContext', 'processIdentity', 'checkpoint'].includes(key))) {
+        throw new TypeError('runtime providers may register only git, gates, tracker, sessionRunner, repository, provider, effect, effectContext, processIdentity, and checkpoint');
+      }
+      if(providers.processIdentity!==undefined&&typeof providers.processIdentity!=='function')throw new TypeError('runtime processIdentity provider must be a function');
+      if ((providers.effect !== undefined || providers.effectContext !== undefined)
+        && (!providers.effect || typeof providers.effectContext !== 'function')) {
+        throw new TypeError('runtime effect and effectContext must be registered together');
+      }
+      for (const [name, methods] of Object.entries(operations)) {
+        if (providers[name] !== undefined && !methods.every(method => typeof providers[name]?.[method] === 'function')) {
+          throw new TypeError(`runtime ${name} provider requires ${methods.join(', ')}`);
+        }
+      }
+      if (providers.provider !== undefined && typeof providers.provider?.verifyUserInput !== 'function') {
+        throw new TypeError('runtime provider requires verifyUserInput');
+      }
     }
     const { sessionRunner, ...injected } = providers;
     const session = createAdapters({ sessionRunner }).session;
-    const adapters = Object.freeze({ ...core, ...injected, session });
-    const launchFinalizer = async unit => {
-      const stateRoot = await getStateRoot(options, cwd, adapters);
-      return launchSessionFinalization({ stateRoot, store: createUnitStateStore(stateRoot), unit, cwd,
-        projectRoot: path.resolve(cwd, options['project-root'] ?? '.'),
-        adapterModule: options.adapters ? path.resolve(cwd, options.adapters) : undefined, adapters });
-    };
-    if (!finalizationPlanDigest && positional[0] === 'unit' && positional[1] === 'finalize' && positional.length === 3) {
-      const stateRoot = await getStateRoot(options, cwd, adapters);
-      const record = await createUnitStateStore(stateRoot).read(positional[2]);
-      if (record?.sessionFinalization && !record.sessionFinalization.closeReceipt && ['Closed', 'Stopped'].includes(record.state)) {
-        const finalizer = await launchFinalizer(positional[2]);
-        return formatCliResult({ code: 3, summary: finalizer.status === 'running'
-          ? 'Exact owner closure is supervised by a separate process' : 'Exact owner closure remains pending',
-          details: { state: record.state, finalizePending: true, finalizer } });
-      }
-    }
-    const output = await runUnitCli(argv, { cwd, contractsDir, adapters, finalizationPlanDigest });
-    const response = JSON.parse(output.slice(output.lastIndexOf('RESULT ') + 7));
-    if (!finalizationPlanDigest && response.finalizePending === true && positional[0] === 'unit') {
-      const unit = positional[1] === 'stage' ? positional[3] : positional[2];
-      const finalizer = await launchFinalizer(unit);
-      const { code, summary, ...details } = response;
-      return formatCliResult({ code, summary, details: { ...details, finalizer } });
+    const output = await runUnitCli(argv, { cwd, contractsDir, adapters: Object.freeze({ ...core, ...injected, session }) });
+    const result = JSON.parse(output.split(/\r?\n/).findLast(line => line.startsWith('RESULT ')).slice(7));
+    // A finalize run inside the owner session cannot close it, so it hands the close to the same detached finalizer.
+    // A bounded-wait finalize is already that survivor and keeps retrying itself.
+    const handOff = argv[1] === 'finalize' && result.externalFinalizerRequired === true && options.wait === undefined;
+    if (argv[0] === 'unit' && (['finish', 'session-stop', 'session-return'].includes(argv[1]) || handOff) && result.finalizePending && options.adapters) {
+      const directory = path.join(result.stateRoot, 'units', argv[2]);
+      await mkdir(directory, { recursive: true });
+      // The detached finalizer keeps re-observing a pending delivery for up to two hours, so a busy owner still receives the
+      // result and the finished session closes without someone rerunning finalize.
+      const arguments_ = [fileURLToPath(new URL('../unit.mjs', import.meta.url)), 'unit', 'finalize', argv[2], '--adapters', path.resolve(cwd, options.adapters), '--wait', '7200', '--interval', '30'];
+      for (const key of ['state-root', 'project-root']) if (options[key]) arguments_.push(`--${key}`, path.resolve(cwd, options[key]));
+      await core.detach(process.execPath, arguments_, { cwd, logPath: path.join(directory, 'finalization.log') });
     }
     return output;
   } catch (error) {

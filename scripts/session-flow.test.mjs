@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,6 +9,7 @@ import { createAdapters } from './lib/adapters.mjs';
 import { createLedgerStore } from './lib/ledger.mjs';
 import { createUnitStateStore } from './lib/unit-state.mjs';
 import { finishSessionUnit } from './lib/session-flow.mjs';
+import { taskDigest } from './lib/session-task.mjs';
 import { runUnitCli } from './lib/unit-driver.mjs';
 
 const packet = [
@@ -46,7 +47,18 @@ const resultFields = {
   remainingRisk: 'none', nextFirstAction: 'read the handoff',
 };
 
-test('final projection precedes a new-session successor and the result records its handoff', async t => {
+function receipt(input, sessionId = 'child-session') {
+  const cwd = input.args.cwd;
+  const incarnationId = 'incarnation-child';
+  return { sessionId, cwd, incarnationId, task: {
+    schema: 'harness.task-receipt/1', effectKey: input.key, sessionId, incarnationId, cwd,
+    promptDigest: taskDigest('approved successor prompt'), threadId: 'thread-child', requestId: 'request-child',
+    turnId: 'turn-child', activityId: 'tool-after-request',
+    packets: [{ path: input.args.handoffPath, digest: input.args.handoffDigest }],
+  } };
+}
+
+test('native receipt precedes tracker close and terminal report publication', async t => {
   const { stateRoot, store, adapters } = await fixture(t);
   const order = [];
   const outcome = await finishSessionUnit({
@@ -59,11 +71,11 @@ test('final projection precedes a new-session successor and the result records i
     },
     sessionAdapter: {
       async observe({ cwd }) { order.push(`owner:${cwd}`); return { sessionId: 'parent-session', cwd }; },
-      async execute(request) { order.push(`session:${request.args.unit}`); return { sessionId: 'child-session' }; },
+      async execute(request) { order.push(`session:${request.args.unit}`); assert.equal((await store.read('unit-finish')).resultRef, undefined); return receipt(request); },
       async verify() { return { status: 'unknown' }; },
     },
   });
-  assert.deepEqual(order, ['owner:/work/next', 'tracker:Closed', 'owner:/work/next', 'session:unit-next']);
+  assert.deepEqual(order, ['owner:/work/next', 'owner:/work/next', 'session:unit-next', 'tracker:Closed']);
   assert.equal(outcome.code, 0);
   assert.equal(outcome.sessionId, 'child-session');
   const record = await store.read('unit-finish');
@@ -71,7 +83,7 @@ test('final projection precedes a new-session successor and the result records i
   assert.equal(record.next.unit, 'unit-next');
   assert.equal(record.tracker.projected, true);
   const result = await readFile(record.resultRef.path, 'utf8');
-  assert.match(result, /단위 종료 — 인계: .*unit-next/);
+  assert.match(result, /단위 종료 — 인계 완료: .*unit-next/);
   assert.equal((await readFile(record.next.handoff.path, 'utf8')).trim(), packet);
   const ledger = await createLedgerStore(stateRoot).withLock('unit-finish', entries => entries.read());
   assert.equal(ledger.some(item => item.event === 'intent' && item.effect === 'session.start'), true);
@@ -121,7 +133,7 @@ test('unit finish CLI discovers the current owner and dispatches the exact cwd',
       contractVersion: 'harness.session-adapter/1',
       capabilities: ['fix-forward', 'failure-classification-five-way', 'retry-limit', 'ops-e0-only', 'policy-review'],
       async observe(input) { observed.push(input.cwd); return { sessionId: 'parent-session', cwd: input.cwd }; },
-      async execute(input) { started.push(input.args.cwd); return { sessionId: 'child-session' }; },
+      async execute(input) { started.push(input.args.cwd); return receipt(input); },
       async verify() { return { status: 'unknown' }; },
     },
   });
@@ -199,7 +211,7 @@ test('an uncertain runner result preserves its intent and does not launch the sa
   assert.equal(ledger.filter(item => item.event === 'result' && item.effect === 'session.start').length, 0);
 });
 
-test('a real CLI process observes its own cwd before dispatching a distinct successor process', async t => {
+test('a real process without a native receipt cannot publish a terminal result', async t => {
   const { stateRoot, store, root } = await fixture(t, false);
   const requestPath = path.join(root, 'finish.json');
   const tracePath = path.join(root, 'adapter-trace.json');
@@ -258,12 +270,13 @@ test('a real CLI process observes its own cwd before dispatching a distinct succ
   assert.equal(trace[2].event, 'execute');
   assert.equal(trace[2].cwd, cwd);
   assert.notEqual(trace[2].sessionId, trace[0].sessionId);
-  assert.equal(result.code, 0);
-  assert.equal(record.state, 'Closed');
+  assert.equal(result.code, 3);
+  assert.equal(record.state, 'Delivered');
+  assert.equal(record.resultRef, undefined);
   assert.equal(record.next.unit, 'unit-next');
   const intent = ledger.find(row => row.event === 'intent' && row.effect === 'session.start');
   assert.ok(intent);
-  assert.equal(ledger.find(row => row.event === 'result' && row.seq === intent.seq)?.result?.sessionId, trace[2].sessionId);
+  assert.equal(ledger.some(row => row.event === 'result' && row.seq === intent.seq), false);
 });
 
 test('Delivered retries revalidate accepted head and content before finish, close, or reconcile', async t => {
@@ -302,18 +315,19 @@ test('uncertain start retries preserve original packet and result before reconci
     sessionAdapter: {
       async observe({ cwd }) { return { sessionId: 'parent-session', cwd }; },
       async execute() { starts += 1; throw new Error('lost response'); },
-      async verify() { verifications += 1; return { status: 'completed', result: { sessionId: 'child', cwd: '/work/next' } }; },
+      async verify(input) { verifications += 1; return { status: 'completed', result: receipt(input, 'child') }; },
     },
   };
   assert.equal((await finishSessionUnit(input)).code, 3);
   const original = await f.store.read('unit-finish');
   const originalPacket = await readFile(original.next.handoff.path, 'utf8');
-  const originalResult = await readFile(original.resultRef.path, 'utf8');
+  assert.equal(original.resultRef, undefined);
+  await assert.rejects(readFile(path.join(f.stateRoot, 'handoff', 'unit-finish-result.md')), { code: 'ENOENT' });
   for (const update of [{ handoffContent: packet.replace('검증: focused tests pass', '검증: different evidence') }, { resultFields: { ...resultFields, verification: 'different result' } }]) {
     await assert.rejects(() => finishSessionUnit({ ...input, ...update }), { code: 'EFFECT_UNCERTAIN' });
     assert.deepEqual(await f.store.read('unit-finish'), original);
     assert.equal(await readFile(original.next.handoff.path, 'utf8'), originalPacket);
-    assert.equal(await readFile(original.resultRef.path, 'utf8'), originalResult);
+    assert.equal((await f.store.read('unit-finish')).resultRef, undefined);
   }
   assert.equal(starts, 1);
   assert.equal(verifications, 0);
@@ -332,7 +346,7 @@ test('tracker reconcile and public close cannot close an approved successor befo
     successor: { approved: true, unit: 'unit-next', cwd: '/work/next' }, parentSessionId: 'parent-session', adapters: f.adapters, trackerAdapter: tracker,
     sessionAdapter: {
       async observe({ cwd }) { return { sessionId: 'parent-session', cwd }; },
-      async execute() { starts += 1; return { sessionId: 'child', cwd: '/work/next' }; },
+      async execute(input) { starts += 1; return receipt(input, 'child'); },
       async verify() { return { status: 'unknown' }; },
     },
   };
@@ -343,8 +357,64 @@ test('tracker reconcile and public close cannot close an approved successor befo
   assert.equal((await f.store.read('unit-finish')).state, 'Delivered');
   await runUnitCli(['unit', 'close', 'unit-finish'], options);
   assert.equal((await f.store.read('unit-finish')).state, 'Delivered');
-  assert.equal(starts, 0);
+  assert.equal(starts, 1);
   assert.equal((await finishSessionUnit(input)).code, 0);
   assert.equal(starts, 1);
   assert.equal((await f.store.read('unit-finish')).state, 'Closed');
+});
+
+test('successor edits after its receipt do not invalidate a sealed predecessor', async t => {
+  const f = await fixture(t, false);
+  let target = { head: 'head-1', contentFingerprint: 'sha256:current' };
+  let starts = 0;
+  f.adapters.git.inspectUnit = async () => target;
+  const input = { ...f, unit: 'unit-finish', resultFields, handoffContent: packet,
+    successor: { approved: true, unit: 'unit-next', cwd: '/work/next' }, parentSessionId: 'parent-session',
+    sessionAdapter: {
+      async observe({ cwd }) { return { sessionId: 'parent-session', cwd }; },
+      async execute(input) { starts += 1; target = { head: 'successor-head', contentFingerprint: 'sha256:successor-edit' }; return receipt(input); },
+      async verify() { return { status: 'unknown' }; },
+    } };
+  assert.equal((await finishSessionUnit(input)).code, 0);
+  assert.equal((await f.store.read('unit-finish')).state, 'Closed');
+  assert.equal(starts, 1);
+});
+
+test('a crash after close recovers report publication without another successor launch', async t => {
+  const f = await fixture(t, false);
+  let starts = 0;
+  const resultPath = path.join(f.stateRoot, 'handoff', 'unit-finish-result.md');
+  await mkdir(resultPath, { recursive: true });
+  const input = { ...f, unit: 'unit-finish', resultFields, handoffContent: packet,
+    successor: { approved: true, unit: 'unit-next', cwd: '/work/next' }, parentSessionId: 'parent-session',
+    sessionAdapter: {
+      async observe({ cwd }) { return { sessionId: 'parent-session', cwd }; },
+      async execute(input) { starts += 1; return receipt(input); },
+      async verify() { return { status: 'unknown' }; },
+    } };
+  await assert.rejects(finishSessionUnit(input));
+  assert.equal((await f.store.read('unit-finish')).state, 'Closed');
+  assert.equal((await f.store.read('unit-finish')).resultRef, undefined);
+  await rm(resultPath, { recursive: true });
+  assert.equal((await finishSessionUnit(input)).code, 0);
+  assert.match(await readFile(resultPath, 'utf8'), /단위 종료 — 인계 완료/);
+  assert.equal(starts, 1);
+});
+
+test('recipient-free completion preserves a completed exact-owner finalization on retry', async t => {
+  const f = await fixture(t, false);
+  const owner = { sessionId: 'parent-session', cwd: '/work/current', incarnationId: 'parent-incarnation', closable: true,
+    worker: { executable: '/runtime/worker', incarnationId: 'parent-incarnation', pid: 42, threadId: 'parent-thread' } };
+  const input = { ...f, unit: 'unit-finish', resultFields, goalComplete: true, parentRuntime: owner,
+    sessionAdapter: { async observe() { return owner; } } };
+  const pending = await finishSessionUnit(input);
+  assert.equal(pending.finalizePending, true);
+  const plan = (await f.store.read('unit-finish')).sessionFinalization;
+  assert.equal(plan.recipient, null);
+  assert.equal(plan.mode, 'complete');
+  await f.store.update('unit-finish', record => ({ ...record, sessionFinalization: { ...record.sessionFinalization,
+    launch: { token: 'launch-token' }, closeReceipt: { closed: true, sessionId: owner.sessionId } } }));
+  assert.equal((await finishSessionUnit(input)).code, 0);
+  assert.deepEqual((await f.store.read('unit-finish')).sessionFinalization.launch, { token: 'launch-token' });
+  assert.equal((await f.store.read('unit-finish')).sessionFinalization.closeReceipt.closed, true);
 });

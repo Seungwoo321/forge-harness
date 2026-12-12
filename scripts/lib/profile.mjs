@@ -13,8 +13,8 @@ const validReviewModes = new Set(['none', 'conditional', 'required']);
 const validReviewers = new Set(['session', 'user']);
 
 function hasPassedEvidence(evidence, gate) {
-  return evidence.some(item => item?.gate === gate
-    && item.exit === 0
+  const item = evidence.findLast(item => item?.gate === gate);
+  return Boolean(item && item.exit === 0
     && item.status === 'passed'
     && item.failureClass == null
     && item.nondeterministic !== true
@@ -41,7 +41,8 @@ export function resolveReview({ kind, policy, findings = [], failures = [], evid
       .slice(0, index).some(previous => previous?.signature === failure?.signature)),
   };
   const triggeredBy = mode === 'conditional' ? triggers.filter(trigger => conditions[trigger] === true) : [];
-  return { required: mode === 'required' || (mode === 'conditional' && triggeredBy.length > 0), by, triggeredBy };
+  const unavailable = requiredGates.some(gate => evidence.findLast(item => item?.gate === gate)?.status === 'not-applicable');
+  return { required: mode === 'required' || (mode === 'conditional' && (triggeredBy.length > 0 || unavailable)), by, triggeredBy };
 }
 
 /** Validate the impl-risk contract and its passing risk-tag test evidence. */
@@ -71,10 +72,8 @@ export function validateRiskAssessment({ kind, riskAssessment, acceptance = [], 
     }
     if (scenario.gate !== 'risk-scenarios') add(`${at}.gate`, 'must identify the risk-scenarios gate');
     const passed = hasPassedEvidence(evidence, 'risk-scenarios')
-      && evidence.some(item => item?.gate === 'risk-scenarios'
-        && item.exit === 0 && item.status === 'passed' && item.failureClass == null
-        && item.nondeterministic !== true
-        && item.tests?.some(test => test?.id === scenario.testId || test?.name === scenario.testId));
+      && evidence.findLast(item => item?.gate === 'risk-scenarios')?.tests
+        ?.some(test => test?.id === scenario.testId || test?.name === scenario.testId);
     if (!passed) add(`${at}.testId`, 'must identify a passing test in risk-scenarios evidence');
   }
   return { ok: issues.length === 0, issues };

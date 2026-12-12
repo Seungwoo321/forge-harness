@@ -89,16 +89,23 @@ export function createRecoveryStore(stateRoot) {
       unitName(unit);
       if (!store || typeof store.read !== 'function' || typeof store.update !== 'function') throw new TypeError('Unit Record store is required');
       if (!adapters || typeof adapters.id !== 'function' || typeof adapters.now !== 'function') throw new TypeError('recovery adapters are required');
+      if (failure?.class === 'user-domain' && (typeof failure.resumeCondition !== 'string' || !failure.resumeCondition.trim())) {
+        throw Object.assign(new TypeError('user-domain failure requires a resumeCondition'), { code: 'RESUME_CONDITION_REQUIRED' });
+      }
       return withRegistry(async causes => {
         const current = await store.read(unit);
         if (!current) throw Object.assign(new Error(`unit not found: ${unit}`), { code: 'UNIT_NOT_FOUND' });
         const key = createCauseKey(failure ?? {});
         const prior = causes[key];
         const decision = decideFailure({ failure, cause: prior, retryLimit, resolverLimit, needsDiagnosis, resolverDepth });
+        const resumeCondition = failure.resumeCondition?.trim() || (decision.action === 'stop'
+          ? `Resume after verified remediation or a verified external-condition change for ${decision.cause.causeKey}; recorded retry and resolver budgets remain in force`
+          : null);
         const record = {
           id: adapters.id(), unit, class: decision.cause.class, failurePoint: failure.failurePoint,
           causeKey: decision.cause.causeKey, signature: decision.signature, occurrence: decision.cause.occurrences,
           action: decision.action, evidence: failure.evidence ?? null, reason: failure.reason,
+          ...(resumeCondition ? { resumeCondition } : {}),
           snapshot: failure.snapshot ?? null,
           recordedAt: adapters.now(),
         };

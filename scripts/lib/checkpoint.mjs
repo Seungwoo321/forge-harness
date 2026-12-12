@@ -29,7 +29,7 @@ export function checkpointRef({ unit, stage, attempt }) {
   return `refs/harness/${unit}/${stage}.${attempt}`;
 }
 
-export async function createCheckpoint({ unit, stage, attempt, exclude = [], head, adapter }) {
+export async function createCheckpoint({ unit, stage, attempt, exclude = [], head, inputDigest, legacy = false, adapter }) {
   const ref = checkpointRef({ unit, stage, attempt });
   if (!Array.isArray(exclude) || exclude.some(pattern => typeof pattern !== 'string' || !pattern)) {
     throw new TypeError('exclude must contain non-empty glob patterns');
@@ -37,7 +37,7 @@ export async function createCheckpoint({ unit, stage, attempt, exclude = [], hea
   if (!adapter || typeof adapter.createCheckpoint !== 'function') {
     throw new TypeError('checkpoint adapter must implement createCheckpoint');
   }
-  const result = await adapter.createCheckpoint({ ref, exclude: [...new Set(exclude)], respectGitignore: true, head });
+  const result = await adapter.createCheckpoint({ ref, exclude: [...new Set(exclude)], respectGitignore: true, head, inputDigest, legacy });
   if (!result || typeof result.commit !== 'string' || !result.commit) throw new Error('checkpoint adapter did not return a commit');
   if (result.worktreeChanged !== false || result.indexChanged !== false) {
     throw new Error('checkpoint adapter changed the worktree or real index');
@@ -84,7 +84,7 @@ export function attributeChanges({ unit, firstCheckpointDiff, attemptDiff, isola
 }
 
 function globRegex(pattern) {
-  const value = normalizeRepoPath(pattern);
+  const value = normalizeRepoPath(pattern).replace(/\/$/, '');
   let out = '^';
   for (let i = 0; i < value.length; i += 1) {
     const char = value[i];
@@ -98,16 +98,15 @@ function globRegex(pattern) {
     else if (char === '?') out += '[^/]';
     else out += char.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
   }
-  return new RegExp(`${out}$`);
+  return new RegExp(`${out}${/[*?]/.test(value) ? '' : '(?:/.*)?'}$`);
 }
 
-export function scopeGuard({ changedPaths, scopePaths = [], productPaths = [], goalClass }) {
+export function scopeGuard({ changedPaths, scopePaths = [], productPaths, goalClass }) {
   if (!['task', 'product-live', 'product-prelaunch'].includes(goalClass)) throw new TypeError(`unsupported goal class: ${goalClass}`);
-  const allowedPaths = goalClass === 'product-prelaunch' ? productPaths : scopePaths;
+  const allowedPaths = goalClass === 'product-prelaunch' && productPaths !== undefined ? productPaths : scopePaths;
   if (!Array.isArray(allowedPaths)) throw new TypeError('allowed paths must be an array');
   const paths = attemptChangedPaths(changedPaths);
-  const allowed = goalClass === 'product-prelaunch' ? allowedPaths : allowedPaths;
-  const patterns = allowed.map(globRegex);
+  const patterns = allowedPaths.map(globRegex);
   const outside = paths.filter(file => !patterns.some(pattern => pattern.test(file)));
   return outside.length
     ? { ok: false, finding: { kind: 'scope-guard', severity: 'must-fix', paths: outside, resolvedAt: null } }

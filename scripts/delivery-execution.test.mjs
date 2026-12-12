@@ -17,6 +17,8 @@ async function fixture(t, { level = 'merge', mode = 'normal', committed = false,
   t.after(() => rm(root, { recursive: true, force: true }));
   const cwd = path.join(root, 'product');
   await mkdir(cwd);
+  const gateSource = 'console.log(JSON.stringify({ok:true,covers:["AC-1"]}))';
+  await writeFile(path.join(cwd, 'gate.mjs'), gateSource);
   const stateRoot = path.join(root, 'state');
   const native = path.join(root, 'repository.json');
   const trace = path.join(root, 'commands.ndjson');
@@ -65,7 +67,7 @@ else if(operation==='execute'){
  let r;
  if(input.effect==='git.commit'){
   if(s.mode==='hook-change'){s.target.tree='hook-tree';s.target.indexTree='hook-tree';s.target.contentFingerprint='hook-fp'}
-  if(['hook-failure','auth-failure','harness-failure','environment-failure'].includes(s.mode))r={status:'not-applied',failure:{class:s.mode==='auth-failure'?'user-domain':s.mode==='harness-failure'?'harness':s.mode==='environment-failure'?'environment':'product',reason:s.mode},verify:proof};
+  if(['hook-failure','auth-failure','harness-failure','environment-failure'].includes(s.mode))r={status:'not-applied',failure:{class:s.mode==='auth-failure'?'user-domain':s.mode==='harness-failure'?'harness':s.mode==='environment-failure'?'environment':'product',reason:s.mode,...(s.mode==='auth-failure'?{resumeCondition:'repository credentials are refreshed'}:{})},verify:proof};
   else {r={sha:'commit-1',parent:input.args.parent,tree:s.target.tree,contentFingerprint:s.target.contentFingerprint};s.target.head=r.sha;s.target.headTree=s.mode==='wrong-head-tree'?'unaccepted-tree':r.tree;s.target.headParent=s.mode==='wrong-parent'?'other-parent':input.args.parent}
  }else if(input.effect==='git.push'){
   r=['remote-ahead','remote-conflict'].includes(s.mode)?{status:'remote-ahead',remoteHead:'remote-2',verify:proof}:s.mode==='malformed-push'?{status:'success'}:{head:input.args.head};
@@ -84,7 +86,7 @@ export function createRuntimeAdapters({cwd,adapters}) {
  const call=async(operation,input)=>{const r=await adapters.command(${JSON.stringify(process.execPath)},[${JSON.stringify(stub)},operation,JSON.stringify(input)],{cwd});if(r.exitCode!==0)throw Error('lost repository response');return JSON.parse(r.stdout)};
  const methods={deliveryContext:x=>call('context',x),execute:x=>call('execute',x),verify:x=>call('verify',x)};
  return {git:{inspectUnit:x=>call('inspect',x),...methods},repository:{...methods},provider:{verifyUserInput:x=>call('user-input',x)},
-  gates:{async describe(id){return{id,command:['gate',id],files:[{path:'src/main.mjs',content:'source'}],format:'exec',reportPath:'report.json'}},async run(){return{exit:0,ok:true,covers:['AC-1'],report:'{}',reportPath:'report.json'}}}};
+  gates:{async describe(id){return{id,command:[${JSON.stringify(process.execPath)},'gate.mjs'],files:[{path:'gate.mjs',content:${JSON.stringify(gateSource)}}],format:'exec',resultFormat:'json'}}}};
 }
 `);
   const request = path.join(root, 'finish.json');
@@ -186,7 +188,8 @@ test('public PR uncertainty is inspection-only until exact existing open PR reso
 for (const mode of ['closed-pr','merged-pr']) test(`public new delivery never reuses ${mode}`, async t => {
   const f = await fixture(t, { level: 'pr', committed: true });
   assert.equal(f.run('finish').code, 0);
-  await f.store.update('unit-a', r => ({ ...r, state:'Accepted', deliveryResult:null }));
+  await f.store.update('unit-a', r => ({ ...r, state:'Accepted', deliveryResult:null,
+    handoffAttempt:null, pendingCompletion:null, result:null, resultRef:null }));
   await f.editNative(s => { s.mode=mode; });
   assert.equal(f.run('finish').code, 0);
   assert.equal(effects(await f.commands()).filter(effect => effect === 'pr.create').length, 2);
@@ -198,6 +201,10 @@ for (const [mode,state] of [['hook-failure','Implementing'],['auth-failure','Sto
   const record = await f.store.read('unit-a');
   assert.equal(record.state, state);
   assert.equal(record.failures.length, 1);
+  if (mode === 'auth-failure') {
+    const failure = JSON.parse(await readFile(path.join(f.stateRoot, record.failures[0].path), 'utf8'));
+    assert.equal(failure.resumeCondition, 'repository credentials are refreshed');
+  }
   assert.deepEqual(effects(await f.commands()), ['git.commit']);
 });
 

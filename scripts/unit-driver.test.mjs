@@ -1,18 +1,26 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createUnitStateStore } from './lib/unit-state.mjs';
-import { runUnitCli } from './lib/unit-driver.mjs';
+import { runUnitCli as runCoreUnitCli } from './lib/unit-driver.mjs';
 import { runPolicyCli } from './policy.mjs';
 import { createRecoveryStore } from './lib/recovery-store.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function runUnitCli(argv, options) {
+  const gateCommand = argv[0] === 'unit' && argv[1] === 'accept' || argv[0] === 'evidence' && argv[1] === 'rerun';
+  return runCoreUnitCli(argv, gateCommand && !options.cwd ? { ...options, cwd: path.dirname(options.stateRoot) } : options);
+}
+
 async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'forge-driver-'));
+  await Promise.all(['typecheck', 'lint', 'tests', 'build', 'acceptance-coverage', 'risk-scenarios'].map(id =>
+    writeFile(path.join(root, `${id}.mjs`), `source:${id}`)));
   t.after(() => rm(root, { recursive: true, force: true }));
   const stateRoot = path.join(root, 'work-state');
   const unit = 'unit-a';
@@ -27,6 +35,7 @@ async function fixture(t) {
     command: async () => ({ exitCode: 0, stdout: `${root}/.git\n` }),
     now: () => '2026-01-01T00:00:00.000Z',
     id: () => 'failure-1',
+    git: { async inspectUnit() { return { head: 'head-1', contentFingerprint: 'sha256:content' }; } },
     checkpoint: {
       async createCheckpoint({ ref }) { return { commit: `commit:${ref}`, worktreeChanged: false, indexChanged: false, excluded: [] }; },
       async inspectChanges({ unit: changedUnit }) { return checkpointChanges.get(changedUnit) ?? { firstCheckpointDiff: [], attemptDiff: [] }; },
@@ -46,27 +55,32 @@ function acceptanceAdapters({ kind = 'impl', coverage = true, pendingGate = null
   let targetIndex = 0;
   const head = 'head-1';
   const contentFingerprint = 'sha256:content';
+  const described = new Map();
+  const gates = {
+    async describe(id) {
+      const gate = { id, command: ['node', 'check', id], files: [{ path: `${id}.mjs`, content: `source:${id}` }], format: id === pendingGate ? 'exec' : 'tap', reportPath: `${id}.tap`, acPattern: 'AC-1', ...(id === pendingGate ? { resultFormat: 'json' } : {}) };
+      described.set(id, gate);
+      return gate;
+    },
+    async run(gate) {
+      gatesRun.push(gate.id);
+      const testName = gate.id === 'risk-scenarios' ? 'risk validation AC-1' : 'covers AC-1';
+      const report = coverage ? `TAP version 13\n1..1\nok 1 - ${testName}\n` : 'TAP version 13\n1..1\nok 1 - no coverage\n';
+      return { exit: 0, report, reportPath: gate.reportPath, ...(gate.id === pendingGate ? { judge: { status: 'pending' } } : {}) };
+    },
+  };
   return {
     gatesRun,
     adapters: {
       now: () => '2026-01-01T00:00:00.000Z',
       git: { async inspectUnit() { return liveTargets?.[targetIndex++] ?? { head, contentFingerprint }; } },
-      gates: {
-        async describe(id) {
-          return { id, command: ['node', 'check', id], files: [{ path: `${id}.mjs`, content: `source:${id}` }], format: 'tap', reportPath: `${id}.tap`, acPattern: 'AC-1' };
-        },
-        async run(gate) {
-          gatesRun.push(gate.id);
-          const testName = gate.id === 'risk-scenarios' ? 'risk validation AC-1' : 'covers AC-1';
-          const report = coverage
-            ? `TAP version 13\n1..1\nok 1 - ${testName}\n`
-            : 'TAP version 13\n1..1\nok 1 - no coverage\n';
-          return {
-            exit: 0, report, reportPath: gate.reportPath,
-            ...(gate.id === pendingGate ? { judge: { status: 'pending' } } : {}),
-          };
-        },
+      async command(_binary, args) {
+        const gate = described.get(args.at(-1));
+        const output = await gates.run(gate);
+        return { exitCode: output.exit, stdout: gate.resultFormat === 'json'
+          ? JSON.stringify({ ok: true, covers: coverage ? ['AC-1'] : [], judge: output.judge }) : output.report };
       },
+      gates,
     },
   };
 }
@@ -658,6 +672,139 @@ test('review rejects stale targets and must-fix ship, while a fix verdict return
   assert.equal((await fix.store.read(fix.unit)).state, 'Implementing');
 });
 
+for (const verdict of ['ship', 'fix']) {
+  test(`managed ${verdict} review keeps its unit open with immutable proof of the applied target decision`, async t => {
+    const { stateRoot, unit, store, adapters } = await fixture(t);
+    const reviewer = `managed-review-${verdict}`;
+    await prepareReviewTarget(store, unit);
+    await createReviewUnit(store, reviewer, unit);
+    await store.update(reviewer, current => ({ ...current, managedGoal: { id: 'goal-review', definitionDigest: 'sha256:definition' } }));
+    const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
+    const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
+    const inputBytes = await readFile(opened.input);
+    const input = JSON.parse(inputBytes);
+    const outputPath = path.join(stateRoot, 'managed-review-output.json');
+    const findings = [{ id: 'review-finding', kind: 'review', severity: verdict === 'fix' ? 'must-fix' : 'nice',
+      site: 'source.mjs:1', claim: 'Observed review result', case: 'Input validation', fix: 'Apply the reviewed correction' }];
+    const outputBytes = Buffer.from(JSON.stringify({ inputDigest: input.inputDigest, attempt: input.attempt,
+      submissionId: `managed-${verdict}`, status: 'done', summary: 'Review performed', findings, verdict, reviewedHead: input.head }, null, 2));
+    await writeFile(outputPath, outputBytes);
+    await store.update(unit, current => ({ ...current, tracker: { ref: 'target-review' } }));
+    let interrupted = false;
+    adapters.tracker = { async read() {
+      if (!interrupted) {
+        interrupted = true;
+        await store.update(reviewer, current => ({ ...current, feedback: [...current.feedback, 'Concurrent tracker observation'] }));
+      }
+      return null;
+    }, async project() {} };
+    const interruptedSubmit = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
+    assert.equal(interruptedSubmit.error, 'STAGE_STALE');
+    assert.equal((await store.read(reviewer)).profileCompletion, undefined);
+    const appliedTarget = await store.read(unit);
+    assert.equal(appliedTarget.reviewDecision.submissionId, `managed-${verdict}`);
+    const submitted = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
+    assert.equal(submitted.code, 0, JSON.stringify(submitted));
+    assert.equal((await store.read(unit)).revision, appliedTarget.revision);
+    const record = await store.read(reviewer);
+    assert.equal(record.state, 'InReview');
+    assert.equal(record.resultRef, undefined);
+    const proof = record.profileCompletion;
+    assert.deepEqual({ kind: proof.kind, target: proof.targetUnit, verdict: proof.verdict, attempt: proof.attempt },
+      { kind: 'review', target: unit, verdict, attempt: 1 });
+    for (const key of ['input', 'output', 'applied']) {
+      const bytes = await readFile(proof[key].path);
+      assert.equal(proof[key].digest, `sha256:${createHash('sha256').update(bytes).digest('hex')}`);
+    }
+    assert.deepEqual(await readFile(proof.input.path), inputBytes);
+    assert.deepEqual(await readFile(proof.output.path), outputBytes);
+    assert.equal(record.stages[0].attempts[0].outputRef.digest, proof.output.digest);
+    const target = await store.read(unit);
+    assert.equal(target.reviewDecision.outputDigest, proof.output.digest);
+    assert.deepEqual(target.findings, findings);
+    assert.deepEqual(JSON.parse(await readFile(proof.applied.path)), { targetUnit: unit, head: input.head,
+      contentFingerprint: input.contentFingerprint, submissionId: `managed-${verdict}`, verdict, findings });
+    await writeFile(outputPath, '{}');
+    await store.update(unit, current => ({ ...current, head: 'next-head', reviewDecision: null, verdict: null }));
+    assert.deepEqual(await readFile(proof.output.path), outputBytes);
+    assert.equal(JSON.parse(await readFile(proof.applied.path)).head, input.head);
+  });
+}
+
+test('interrupted review recovery rejects changed output bytes, target content, head or reviewer identity', async t => {
+  for (const mutation of ['output', 'head', 'content', 'reviewer']) await t.test(mutation, async t => {
+    const { stateRoot, unit, store, adapters } = await fixture(t);
+    const reviewer = 'recover-review';
+    await prepareReviewTarget(store, unit);
+    await createReviewUnit(store, reviewer, unit);
+    const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
+    const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
+    const input = JSON.parse(await readFile(opened.input, 'utf8'));
+    const outputPath = path.join(stateRoot, 'recover-review-output.json');
+    const output = JSON.stringify({ inputDigest: input.inputDigest, attempt: 1, submissionId: 'recover-review',
+      status: 'done', summary: 'Changes required', findings: [], verdict: 'fix', reviewedHead: input.head });
+    await writeFile(outputPath, output);
+    await store.update(unit, current => ({ ...current, tracker: { ref: 'target-review' } }));
+    let interrupted = false;
+    adapters.tracker = { async read() {
+      if (!interrupted) { interrupted = true; await store.update(reviewer, current => ({ ...current, feedback: ['interrupted'] })); }
+      return null;
+    }, async project() {} };
+    assert.equal(result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options)).error, 'STAGE_STALE');
+    if (mutation === 'output') await writeFile(outputPath, `${output}\n`);
+    else await store.update(unit, current => ({ ...current,
+      ...(mutation === 'head' ? { head: 'different-head' } : mutation === 'content' ? { contentFingerprint: 'sha256:different' }
+        : { reviewDecision: { ...current.reviewDecision, reviewerUnit: 'different-reviewer' } }) }));
+    const retried = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
+    assert.equal(retried.error, 'STAGE_STALE');
+    assert.equal((await store.read(reviewer)).profileCompletion, undefined);
+    assert.equal((await store.read(reviewer)).state, 'InReview');
+  });
+});
+
+test('review-kind product changes are rejected before applying a verdict or producing completion evidence', async t => {
+  const { stateRoot, unit, store, adapters, checkpointChanges } = await fixture(t);
+  const reviewer = 'readonly-review';
+  await prepareReviewTarget(store, unit);
+  await createReviewUnit(store, reviewer, unit);
+  const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
+  const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
+  const input = JSON.parse(await readFile(opened.input, 'utf8'));
+  const outputPath = path.join(stateRoot, 'readonly-review-output.json');
+  await writeFile(outputPath, JSON.stringify({ inputDigest: input.inputDigest, attempt: 1, submissionId: 'readonly-review',
+    status: 'done', summary: 'Review', findings: [], verdict: 'ship', reviewedHead: input.head }));
+  checkpointChanges.set(reviewer, { firstCheckpointDiff: ['source.mjs'], attemptDiff: ['source.mjs'] });
+  const submitted = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
+  assert.equal(submitted.error, 'REVIEW_CHANGED_FILES');
+  assert.equal((await store.read(unit)).verdict, null);
+  assert.equal((await store.read(reviewer)).profileCompletion, undefined);
+});
+
+test('a completed review waits for terminal tracker projection before closing', async t => {
+  const { stateRoot, unit, store, adapters } = await fixture(t);
+  const reviewer = 'tracked-review';
+  await prepareReviewTarget(store, unit);
+  await createReviewUnit(store, reviewer, unit);
+  await store.update(reviewer, current => ({ ...current, tracker: { ref: 'tracking/review', projected: false } }));
+  adapters.tracker = { async read() { throw new Error('tracker unavailable'); }, async project() { throw new Error('tracker unavailable'); } };
+  const options = { stateRoot, contractsDir: path.join(repo, 'skills'), adapters };
+  const opened = result(await runUnitCli(['unit', 'stage', 'open', reviewer, 'review'], options));
+  const input = JSON.parse(await readFile(opened.input, 'utf8'));
+  const outputPath = path.join(stateRoot, 'tracked-review-output.json');
+  await writeFile(outputPath, JSON.stringify({ inputDigest: input.inputDigest, attempt: 1, submissionId: 'tracked-review',
+    status: 'done', summary: 'Review', findings: [], verdict: 'ship', reviewedHead: input.head }));
+  const submitted = result(await runUnitCli(['unit', 'stage', 'submit', reviewer, 'review', '--output', outputPath], options));
+  assert.equal(submitted.code, 0, JSON.stringify(submitted));
+  assert.equal((await store.read(reviewer)).state, 'InReview');
+  assert.ok((await store.read(reviewer)).profileCompletion);
+  let projected;
+  adapters.tracker = { async read() { return projected; }, async project(_ref, value) { projected = value; } };
+  const closed = result(await runUnitCli(['unit', 'close', reviewer], options));
+  assert.equal(closed.code, 0, JSON.stringify(closed));
+  assert.equal((await store.read(reviewer)).state, 'Closed');
+  assert.equal(projected.state, 'Closed');
+});
+
 test('impl-risk acceptance requires named passing risk-gate evidence and a stable Git target', async t => {
   const { stateRoot, unit, store } = await fixture(t);
   await prepareAcceptanceRecord(store, unit, { kind: 'impl-risk', review: { mode: 'none', by: 'session', triggers: [] } });
@@ -686,4 +833,115 @@ test('impl-risk acceptance requires named passing risk-gate evidence and a stabl
   assert.equal(stale.code, 1);
   assert.equal((await changed.store.read(changed.unit)).state, 'SelfGated');
   assert.equal((await changed.store.read(changed.unit)).accepted, null);
+});
+
+test('unavailable project checks require a real review before public acceptance', async t => {
+ for (const mode of ['conditional','required']) await t.test(mode,async t => {
+  const {root,stateRoot,unit,store,adapters}=await fixture(t);
+  await writeFile(path.join(root,'package.json'),'{"scripts":{"test":"node test"}}');
+  await prepareAcceptanceRecord(store,unit,{review:{mode,by:'session',triggers:[]}});
+  const gateAdapters=acceptanceAdapters().adapters;
+  const describe=gateAdapters.gates.describe, run=gateAdapters.gates.run;
+  gateAdapters.gates.describe=async id => ['typecheck','build'].includes(id)
+    ? {id,command:['inspect-script',id],files:[{path:'package.json',content:'{"scripts":{"test":"node test"}}'}],format:'exec',reportPath:`${id}.txt`,applicability:{state:'not-applicable',reason:`No ${id} script`,evidencePath:'package.json'}}
+    : describe(id);
+  gateAdapters.gates.run=async gate => { if (gate.applicability) throw new Error('applicability must be derived by the control plane'); return run(gate); };
+  const first=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters:gateAdapters}));
+  assert.equal(first.code,20,JSON.stringify(first));
+  const record=await store.read(unit);
+  assert.equal(record.state,'InReview');
+  assert.deepEqual(record.evidence.filter(item=>item.status==='not-applicable').map(item=>item.gate),['typecheck','build']);
+  assert.ok(record.evidence.filter(item=>item.status==='not-applicable').every(item=>item.covers.length===0));
+  const rerun=result(await runUnitCli(['evidence','rerun',unit,'--gate','typecheck'],{cwd:root,stateRoot,adapters:gateAdapters}));
+  assert.equal(rerun.code,0,JSON.stringify(rerun));
+  assert.equal(rerun.record.status,'not-applicable');
+  await createReviewUnit(store,'review-unit',unit);
+  const options={stateRoot,contractsDir:path.join(repo,'skills'),adapters};
+  const opened=result(await runUnitCli(['unit','stage','open','review-unit','review'],options));
+  const input=JSON.parse(await readFile(opened.input,'utf8'));
+  const output=path.join(stateRoot,'review-na.json');
+  await writeFile(output,JSON.stringify({inputDigest:input.inputDigest,attempt:input.attempt,submissionId:'review-na',status:'done',summary:'Reviewed',findings:[],verdict:'ship',reviewedHead:input.head}));
+  assert.equal(result(await runUnitCli(['unit','stage','submit','review-unit','review','--output',output],options)).code,0);
+  const accepted=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters:gateAdapters}));
+  assert.equal(accepted.state,'Accepted',JSON.stringify(accepted));
+  assert.equal((await store.read(unit)).accepted.basis,'review');
+ });
+});
+
+
+test('applicability rejects forged project configuration and an incompatible no-review policy', async t => {
+  const {root,stateRoot,unit,store}=await fixture(t);
+  await writeFile(path.join(root,'package.json'),'{"scripts":{"build":"node build"}}');
+  await prepareAcceptanceRecord(store,unit,{review:{mode:'none',by:'session',triggers:[]}});
+  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe;
+  adapters.gates.describe=async id => id==='build'
+    ? {id,command:['inspect-script',id],files:[{path:'package.json',content:'{"scripts":{}}'}],format:'exec',reportPath:'build.txt',applicability:{state:'not-applicable',reason:'No build script',evidencePath:'package.json'}}
+    : describe(id);
+  let response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.equal(response.error,'ADAPTER_INVALID');
+  await writeFile(path.join(root,'package.json'),'{"scripts":{}}');
+  adapters.gates.run=async gate => gate.applicability ? {exit:0,ok:true,report:'Script absent',reportPath:gate.reportPath,covers:[]} : {exit:0,report:'TAP version 13\n1..1\nok 1 - AC-1\n',reportPath:gate.reportPath};
+  response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.equal(response.code,1); assert.match(response.summary,/configure the missing check or explicitly change the review policy/);
+  assert.equal((await store.read(unit)).state,'SelfGated');
+  adapters.gates.describe = describe;
+  response = result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.equal(response.code,0,JSON.stringify(response));
+  assert.equal(response.accepted.basis,'gates');
+  assert.ok((await store.read(unit)).evidence.some(item=>item.status==='not-applicable'));
+});
+
+test('gate inputs changed during execution cannot leave passing evidence', async t => {
+  const {root,stateRoot,unit,store}=await fixture(t);
+  await prepareAcceptanceRecord(store,unit);
+  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe, run=adapters.gates.run;
+  let changed=false;
+  adapters.gates.describe=async id => { const gate=await describe(id); if(id==='tests' && changed) gate.files[0].content='modified'; return gate; };
+  adapters.gates.run=async gate => { const output=await run(gate); if(gate.id==='tests') changed=true; return output; };
+  const response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.equal(response.error,'EVIDENCE_STALE');
+  assert.notEqual((await store.read(unit)).evidence.findLast(item=>item.gate==='tests').status,'passed');
+});
+
+test('acceptance rejects a gate whose inputs change at the final transaction', async t => {
+  const {root,stateRoot,unit,store}=await fixture(t);
+  await prepareAcceptanceRecord(store,unit);
+  const adapters=acceptanceAdapters().adapters, describe=adapters.gates.describe;
+  let testsObservations=0;
+  adapters.gates.describe=async id => { const gate=await describe(id); if(id==='tests' && ++testsObservations>=4) gate.files[0].content='modified'; return gate; };
+  const response=result(await runUnitCli(['unit','accept',unit],{cwd:root,stateRoot,adapters}));
+  assert.notEqual(response.code,0); assert.notEqual((await store.read(unit)).state,'Accepted');
+});
+
+
+test('cached evidence cannot hide forged live inputs or input changes restored before acceptance', async t => {
+  for (const mutation of ['cached-input', 'during-execution', 'later-gate', 'final-transaction']) await t.test(mutation, async t => {
+    const { root, stateRoot, unit, store } = await fixture(t);
+    await prepareAcceptanceRecord(store, unit);
+    const { adapters } = acceptanceAdapters();
+    const options = { cwd: root, stateRoot, adapters };
+    const file = path.join(root, 'tests.mjs');
+    const restore = async () => { await writeFile(file, 'changed'); await writeFile(file, 'source:tests'); };
+    if (mutation === 'cached-input') {
+      assert.equal(result(await runUnitCli(['unit', 'accept', unit], options)).code, 0);
+      await writeFile(file, 'forged source');
+    } else if (mutation === 'final-transaction') {
+      const inspect = adapters.git.inspectUnit;
+      let observations = 0;
+      adapters.git.inspectUnit = async () => { if (++observations === 3) await restore(); return inspect(); };
+    } else {
+      const run = adapters.gates.run;
+      adapters.gates.run = async gate => {
+        if (gate.id === (mutation === 'during-execution' ? 'tests' : 'build')) await restore();
+        return run(gate);
+      };
+    }
+    const rejected = result(await runUnitCli(['unit', 'accept', unit], options));
+    assert.notEqual(rejected.code, 0, JSON.stringify(rejected));
+    const current = await store.read(unit);
+    assert.equal(current.accepted, null);
+    assert.equal(current.state, 'SelfGated');
+    assert.equal(current.evidence.findLast(item => item.gate === 'tests')?.status, mutation === 'during-execution' ? undefined : 'stale');
+    assert.ok(current.evidence.some(item => item.gate === 'tests' && item.status === 'passed') || mutation === 'during-execution');
+  });
 });

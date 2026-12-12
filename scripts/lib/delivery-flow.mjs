@@ -1,6 +1,6 @@
 import { authorizeDelivery, bindDeliveryCommit, bindMergeResult, validateAcceptedContent } from './delivery.mjs';
 import { createLedgerStore, executeEffect } from './ledger.mjs';
-import { resolvePolicy, prepareEffect } from './policy.mjs';
+import { authorizeEffect, resolvePolicy, prepareEffect } from './policy.mjs';
 import { transitionRecord } from './unit-state.mjs';
 import { createRecoveryStore } from './recovery-store.mjs';
 import { effectArgsDigest, resolveEffectApproval } from './approvals.mjs';
@@ -36,6 +36,11 @@ export async function executeDelivery({ stateRoot, store, unit, requestedDeliver
     throw failure('DELIVERY_PLAN_MISMATCH', 'resumed delivery must retain its original level');
   }
   const inspect = current => adapters.git.inspectUnit({ unit, record: current });
+  const currentPolicy = current => {
+    const latest = resolvePolicy({ unit: current.policyOverrides ?? {}, project: current.policy ?? {} }, { nonInteractive: true }).policy;
+    authorizeDelivery(latest, requestedDelivery);
+    return latest;
+  };
   const validAcceptance = current => current.accepted && !hasInvalidEvidence(current.evidence);
   const invalidate = async (target, reason) => {
     record = await store.update(unit, current => {
@@ -50,6 +55,8 @@ export async function executeDelivery({ stateRoot, store, unit, requestedDeliver
   if (!validAcceptance(record)) return invalidate(null, 'Accepted gate evidence is invalid; reacceptance is required');
   if (requestedDelivery === 'none') {
     record = await store.update(unit, async current => {
+      currentPolicy(current);
+      if (!['Accepted', 'Delivering', 'Delivered'].includes(current.state)) throw failure('INVALID_TRANSITION', 'delivery requires current acceptance');
       const target = await inspect(current);
       if (!validAcceptance(current) || !validateAcceptedContent(current.accepted, target).valid) return transitionRecord({ ...current, accepted: null, reviewDecision: null }, 'SelfGated');
       return current.state === 'Accepted' ? transitionRecord(current, 'Delivering') : current;
@@ -77,7 +84,15 @@ export async function executeDelivery({ stateRoot, store, unit, requestedDeliver
   if (record.state !== 'Accepted' && record.deliveryPlan && effectArgsDigest(plan) !== effectArgsDigest(record.deliveryPlan)) {
     throw failure('DELIVERY_PLAN_MISMATCH', 'resumed delivery must retain its original target and presentation');
   }
-  if (record.state === 'Accepted') record = await store.update(unit, current => transitionRecord({ ...current, deliveryPlan: plan, deliveryResult: null }, 'Delivering'));
+  if (record.state === 'Accepted') record = await store.update(unit, async current => {
+    currentPolicy(current);
+    if (current.state !== 'Accepted' || !validAcceptance(current)
+      || effectArgsDigest(current.accepted) !== effectArgsDigest(record.accepted)
+      || !validateAcceptedContent(current.accepted, await inspect(current)).valid) {
+      throw failure('EFFECT_APPROVAL_REQUIRED', 'delivery acceptance changed before planning');
+    }
+    return transitionRecord({ ...current, deliveryPlan: plan, deliveryResult: null }, 'Delivering');
+  });
 
   const refs = [];
   const reconciled = new Map();
@@ -122,12 +137,14 @@ export async function executeDelivery({ stateRoot, store, unit, requestedDeliver
       approvalRef = approval.id;
     }
     const output = await executeEffect({ unit, effect, args, policy, context, approvalRef,
-      store: context.irreversible ? { withLock: (id, action) => ledgerStore.withLock(id, ledger => store.withLock(id, async current => {
+      store: { withLock: (id, action) => ledgerStore.withLock(id, ledger => store.withLock(id, async current => {
         record = current;
-        if (current.state !== 'Delivering' || await stale()) throw failure('EFFECT_APPROVAL_REQUIRED', 'delivery acceptance changed before execution');
-        await resolveEffectApproval({ record: current, effect, args, approvalRef, provider: adapters.provider });
+        if (current.state !== 'Delivering' || !validAcceptance(current) || context.irreversible && await stale()) throw failure('EFFECT_APPROVAL_REQUIRED', 'delivery acceptance changed before execution');
+        const allowed = authorizeEffect(currentPolicy(current), effect, context);
+        if (!allowed.allowed) throw failure('EFFECT_DENIED', allowed.reason);
+        if (context.irreversible) await resolveEffectApproval({ record: current, effect, args, approvalRef, provider: adapters.provider });
         return await action(ledger);
-      })) } : ledgerStore,
+      })) },
       retryResolved: async ({ intent }) => {
         const recovery = createRecoveryStore(stateRoot);
         const latest = record.failures?.at(-1);
@@ -191,6 +208,7 @@ export async function executeDelivery({ stateRoot, store, unit, requestedDeliver
     const reported = output.result.failure ?? {};
     const failed = await createRecoveryStore(stateRoot).record({ store, unit,
       failure: { class: reported.class ?? 'unknown', failurePoint: effect, reason: reported.reason ?? output.result.status,
+        ...(reported.resumeCondition ? { resumeCondition: reported.resumeCondition } : {}),
         evidence: { seq: output.seq, key: output.key }, snapshot: { evidence: record.evidence ?? [], changedPaths: record.changedPaths ?? [], diff: record.diff ?? {} } },
       retryLimit: policy.retry.maxPerSignature, resolverLimit: policy.retry.maxResolver,
       needsDiagnosis: reported.needsDiagnosis === true, adapters });

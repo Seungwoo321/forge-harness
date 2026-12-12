@@ -6,6 +6,7 @@ const levels = ['E0', 'E1', 'E2', 'E3', 'E4'];
 const deliveryRank = { none: 0, commit: 1, push: 2, pr: 3, merge: 4 };
 
 const effects = {
+  'file.read': ['E0', ['id', 'path', 'digest']],
   'git.commit': ['E2', ['repo', 'branch', 'tree', 'parent'], 'commit'],
   'git.integrate': ['E2', ['repo', 'branch', 'head', 'remoteHead'], 'push'],
   'dependency.install': ['E2', ['repo', 'lockDigest', 'toolVersion']],
@@ -19,6 +20,7 @@ const effects = {
   'deployment.apply': ['E3', ['environment', 'artifactDigest']],
   'db.migrate': ['E3', ['database', 'migrationDigest']],
   'session.start': ['E3', ['unit', 'role', 'attempt']],
+  'session.deliver': ['E3', ['session', 'incarnation', 'resultDigest']],
   'session.close': ['E3', ['session', 'incarnation']],
   'data.delete': ['E4', ['resource', 'selectionDigest']],
 };

@@ -120,13 +120,29 @@ export async function executeEffect({
   if (effectClass === 'E4' && !approvalRef && context.productOwned !== true) {
     throw errorWithCode('EFFECT_APPROVAL_REQUIRED', 'E4 effect requires an approval reference');
   }
-  const verify = async input => {
-    try { return await adapter.verify(input); }
-    catch { return { status: 'unknown', verify: null }; }
-  };
-
   return await store.withLock(unit, async ledger => {
     const records = await ledger.read();
+    const checkpointed = input => ({ ...input,
+      checkpoints: records.filter(row => row.event === 'checkpoint' && row.seq === input.seq && row.key === input.key)
+        .map(row => ({ step: row.step, value: structuredClone(row.value) })),
+      async recordCheckpoint(step, value) {
+        if (typeof step !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(step)
+          || !value || typeof value !== 'object' || Array.isArray(value)) throw errorWithCode('LEDGER_CHECKPOINT_INVALID', 'checkpoint requires a named step and object evidence');
+        const copy = JSON.parse(JSON.stringify(value));
+        const prior = records.find(row => row.event === 'checkpoint' && row.seq === input.seq && row.key === input.key && row.step === step);
+        if (prior) {
+          if (JSON.stringify(prior.value) !== JSON.stringify(copy)) throw errorWithCode('LEDGER_CHECKPOINT_CONFLICT', 'checkpoint evidence is immutable');
+          return;
+        }
+        const record = { event: 'checkpoint', unit, seq: input.seq, key: input.key, step, value: copy, recorded_at: adapter.now() };
+        await ledger.append(record);
+        records.push(record);
+      },
+    });
+    const verify = async input => {
+      try { return await adapter.verify(checkpointed(input)); }
+      catch { return { status: 'unknown', verify: null }; }
+    };
     const intents = records.filter(row => row.event === 'intent' && row.key === prepared.key);
     const priorIntent = intents.at(-1);
     if (priorIntent) {
@@ -188,7 +204,7 @@ export async function executeEffect({
     };
     await ledger.append(intent);
     try {
-      const result = await adapter.execute({ effect, args, key: prepared.key, seq });
+      const result = await adapter.execute(checkpointed({ effect, args, key: prepared.key, seq }));
       const doneAt = adapter.now();
       await ledger.append({ event: 'result', unit, seq, key: prepared.key, result, done_at: doneAt, verify: result?.verify ?? null });
       return { status: 'completed', key: prepared.key, result, seq };

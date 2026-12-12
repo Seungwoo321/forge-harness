@@ -1,5 +1,6 @@
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { readyToClose } from './profile-completion.mjs';
 
 const packetFields = [
   '목표:', '수용 기준:', '작업관리:', '결정:', '변경:', '검증:', '남은 일·위험:', '다음 단위 첫 행동:',
@@ -22,12 +23,12 @@ function lines(value) {
 function outcomeLine(outcome) {
   if (!outcome || typeof outcome !== 'object') throw new TypeError('result outcome is required');
   if (outcome.kind === 'next') {
-    return `단위 종료 — 인계: ${lineValue(outcome.path, 'handoff path')} · 다음: ${lineValue(outcome.unit, 'successor unit')}`;
+    return `단위 종료 — 인계 완료: ${lineValue(outcome.path, 'handoff path')} · 다음: ${lineValue(outcome.unit, 'successor unit')}`;
   }
-  if (outcome.kind === 'complete') return '단위 종료 — 완료';
+  if (outcome.kind === 'complete') return `전체 목표 완료 — ${lineValue(outcome.goal ?? 'approved objective', 'goal')}`;
   if (outcome.kind === 'stopped') {
     if (!stopClasses.has(outcome.classification)) throw new TypeError('unsupported stop classification');
-    return `단위 종료 — 중단: ${lineValue(outcome.classification, 'classification')} · 재개: ${lineValue(outcome.resumeCondition, 'resume condition')}`;
+    return `목표 중단 — ${lineValue(outcome.classification, 'classification')} · 재개: ${lineValue(outcome.resumeCondition, 'resume condition')}`;
   }
   throw new TypeError('blocked units cannot emit a terminal result');
 }
@@ -55,9 +56,9 @@ export function validateUnitResult(content) {
   const rows = (normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized).split('\n');
   if (rows.length > 30) throw new RangeError('result file must contain at most 30 lines');
   const final = rows.at(-1);
-  const valid = final === '단위 종료 — 완료'
-    || /^단위 종료 — 인계: .+ · 다음: .+$/.test(final)
-    || /^단위 종료 — 중단: .+ · 재개: .+$/.test(final);
+  const valid = /^전체 목표 완료 — .+$/.test(final)
+    || /^단위 종료 — 인계 완료: .+ · 다음: .+$/.test(final)
+    || /^목표 중단 — .+ · 재개: .+$/.test(final);
   if (!valid) throw new TypeError('result file must end with a canonical unit outcome');
   return { lines: rows.length, outcome: final };
 }
@@ -77,21 +78,20 @@ export function validateHandoffPacket(content) {
 }
 
 export function prepareSuccessor({ record, handoff, successor, parentSessionId }) {
-  if (!record || record.state !== 'Delivered') throw new Error('successor handoff requires a Delivered unit');
+  if (!readyToClose(record)) throw new Error('successor handoff requires verified unit profile completion');
   if ((record.openDecisions ?? []).length > 0) throw new Error('unresolved decisions prevent successor handoff');
   const packet = validateHandoffPacket(handoff);
-  const result = validateUnitResult(record.result);
+  // A terminal result is published only after the successor receipt exists.
   if (!successor || successor.approved !== true || typeof successor.unit !== 'string' || !successor.unit) {
     throw new Error('successor must be explicitly approved');
   }
   if (successor.sessionId && successor.sessionId === parentSessionId) {
     throw new Error('successor must run in a new session');
   }
-  if (record.tracker && record.tracker.projected !== true) throw new Error('tracker projection must succeed before handoff');
   return {
     unit: successor.unit,
     handoff: { path: lineValue(successor.handoffPath, 'handoff path'), digest: lineValue(successor.handoffDigest, 'handoff digest') },
-    result: result.outcome,
+    result: 'handoff pending',
     packetLines: packet.lines,
     session: 'new',
   };

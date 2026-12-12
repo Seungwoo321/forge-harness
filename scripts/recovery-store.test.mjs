@@ -47,10 +47,11 @@ test('failure records and cause budgets persist across occurrences', async t => 
 
 test('user-domain failure stops without reserving a resolver; harness failure reserves one', async t => {
   const user = await fixture(t, 'user-unit');
-  const userResult = await user.recovery.record({ store: user.store, unit: 'user-unit', failure: { class: 'user-domain', failurePoint: 'decision', reason: 'needs user choice' }, adapters: user.adapters });
+  const userResult = await user.recovery.record({ store: user.store, unit: 'user-unit', failure: { class: 'user-domain', failurePoint: 'decision', reason: 'needs user choice', resumeCondition: 'the user records a decision' }, adapters: user.adapters });
   assert.equal(userResult.decision.action, 'defer');
   assert.equal(userResult.record.state, 'Stopped');
   assert.equal(userResult.decision.cause.resolverAttempts, 0);
+  assert.equal((await user.recovery.readFailure('user-unit', userResult.failure.id)).resumeCondition, 'the user records a decision');
 
   const harness = await fixture(t, 'harness-unit');
   const harnessResult = await harness.recovery.record({ store: harness.store, unit: 'harness-unit', failure: { class: 'harness', failurePoint: 'runner', reason: 'contract rejected' }, adapters: harness.adapters });
@@ -94,7 +95,7 @@ test('resume uses persisted origin state and blocks when an effect intent is unr
 test('unit fail CLI records a user-domain stop without running external commands', async t => {
   const { stateRoot, store, root, adapters } = await fixture(t, 'unit-cli-fail');
   const input = path.join(root, 'failure.json');
-  await writeFile(input, JSON.stringify({ class: 'user-domain', failurePoint: 'approval', reason: 'user decision required' }));
+  await writeFile(input, JSON.stringify({ class: 'user-domain', failurePoint: 'approval', reason: 'user decision required', resumeCondition: 'the user supplies the approval decision' }));
   let commands = 0;
   const output = await runUnitCli(['unit', 'fail', 'unit-cli-fail', '--failure', input], {
     stateRoot,
@@ -104,7 +105,20 @@ test('unit fail CLI records a user-domain stop without running external commands
   assert.equal(result.code, 3);
   assert.equal(result.action, 'defer');
   assert.equal((await store.read('unit-cli-fail')).state, 'Stopped');
+  assert.equal(result.resumeCondition, 'the user supplies the approval decision');
   assert.equal(commands, 0);
+});
+
+test('user-domain failure without a concrete resume condition leaves state and retry budgets unchanged', async t => {
+  const { stateRoot, store, root, adapters } = await fixture(t, 'unit-cli-fail-no-condition');
+  const input = path.join(root, 'failure.json');
+  await writeFile(input, JSON.stringify({ class: 'user-domain', failurePoint: 'approval', reason: 'user decision required' }));
+  const recovery = createRecoveryStore(stateRoot);
+  await assert.rejects(() => recovery.record({
+    store, unit: 'unit-cli-fail-no-condition', failure: { class: 'user-domain', failurePoint: 'approval', reason: 'user decision required' }, adapters,
+  }), { code: 'RESUME_CONDITION_REQUIRED' });
+  assert.equal((await store.read('unit-cli-fail-no-condition')).state, 'Implementing');
+  assert.deepEqual(await recovery.causes(), {});
 });
 
 test('unit resume CLI returns to the persisted origin stage from an explicit adapter snapshot', async t => {

@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import { captureGateInputs, capturedGateReport, executeCapturedGate, persistCapturedReport } from './gate-execution.mjs';
 import { createLedgerStore, executeEffect } from './ledger.mjs';
-import { effectDefinition, prepareEffect, resolvePolicy } from './policy.mjs';
+import { authorizeEffect, effectDefinition, prepareEffect, resolvePolicy } from './policy.mjs';
 import { resolveStoredPolicy } from './policy-store.mjs';
 import { formatCliResult } from './report.mjs';
 import { createStageInput, validateStageOutput } from './stage-contract.mjs';
@@ -11,6 +13,7 @@ import { resolveReview, selectProfile, validateRiskAssessment } from './profile.
 import { closeDeliveredUnit, createProjectionQueue, projectUnit, reconcileProjectionQueue } from './tracker.mjs';
 import { createRecoveryStore, resumeUnitFailure } from './recovery-store.mjs';
 import { finishSessionUnit } from './session-flow.mjs';
+import { finalizeSessionUnit, publishStoppedSessionUnit } from './session-finalization.mjs';
 import { createDecisionStore, validateDecision } from './decisions.mjs';
 import { acceptanceCoverage, evaluateAcceptance, gateFingerprint, hasInvalidEvidence, runGate } from './evidence.mjs';
 import { attributeChanges, createCheckpoint, scopeGuard } from './checkpoint.mjs';
@@ -18,6 +21,11 @@ import { classifySessionBoundary } from './classify.mjs';
 import { recordApproval, resolveEffectApproval } from './approvals.mjs';
 import { acceptedDeliveryMetadata, validateDeliveryContext } from './delivery-flow.mjs';
 import { validateAcceptedContent } from './delivery.mjs';
+import { amendScope, supplementScope, assertScopeReviewFresh, scopeReviewChange } from './scope-amendment.mjs';
+import { resolveFindings } from './finding-resolution.mjs';
+import { changeUnitPolicy } from './unit-policy-change.mjs';
+import { runObservation, validateObservations } from './profile-completion.mjs';
+import { recheckScope } from './scope-recheck.mjs';
 
 const controlPlaneFields = new Set([
   'request', 'unit', 'kind', 'goal', 'policy', 'policySources', 'canon', 'tracker', 'isolation',
@@ -45,8 +53,8 @@ function targetState(record, stage, output) {
   if (output.status === 'needs-diagnosis') return record.state;
   if (stage === 'scope') return 'Implementing';
   if (stage === 'implement') return 'SelfGated';
-  if (stage === 'review') return record.kind === 'review' ? 'Closed' : (output.verdict === 'ship' ? 'Accepted' : 'Implementing');
-  if (stage === 'handoff') return 'Closed';
+  if (stage === 'review') return record.kind === 'review' ? 'InReview' : (output.verdict === 'ship' ? 'Accepted' : 'Implementing');
+  if (stage === 'handoff') return 'Delivered';
   return record.state;
 }
 
@@ -81,13 +89,38 @@ async function atomicWrite(file, value) {
 }
 
 async function readJsonFile(file, label, errorCode) {
+  return (await readJsonDocument(file, label, errorCode)).value;
+}
+
+async function readJsonDocument(file, label, errorCode) {
   try {
-    return JSON.parse(await readFile(file, 'utf8'));
+    const content = await readFile(file);
+    return { content, value: JSON.parse(content.toString('utf8')) };
   } catch (cause) {
     const error = new Error(`${label} must be a readable JSON file: ${file}`, { cause });
     error.code = errorCode;
     throw error;
   }
+}
+
+async function persistStageDocument(inputPath, role, content) {
+  const hash = createHash('sha256').update(content).digest('hex');
+  const file = path.join(path.dirname(inputPath), `${path.basename(inputPath, '.input.json')}.${role}.${hash}.json`);
+  const temporary = `${file}.tmp-${process.pid}-${++temporarySequence}`;
+  try {
+    const handle = await open(temporary, 'wx', 0o600);
+    try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
+    try { await link(temporary, file); }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (!(await lstat(file)).isFile() || !(await readFile(file)).equals(content)) {
+        throw Object.assign(new Error('immutable stage document changed'), { code: 'STAGE_STALE' });
+      }
+    }
+    const directory = await open(path.dirname(file), 'r');
+    try { await directory.sync(); } finally { await directory.close(); }
+  } finally { await rm(temporary, { force: true }); }
+  return { path: file, digest: `sha256:${hash}` };
 }
 
 function readinessFor(contract, record, contracts) {
@@ -117,6 +150,75 @@ function attemptsFor(record, stage) {
 
 function firstCheckpoint(record) {
   return (record.stages ?? []).flatMap(stage => attemptsFor(record, stage.name)).find(attempt => attempt.checkpoint)?.checkpoint;
+}
+
+function reviewSnapshot(record) {
+  if (record?.state === 'InReview' && record.head === undefined && record.contentFingerprint === undefined
+    && record.reviewDecision?.required && record.diff === null && record.handoff === null) {
+    return { ...record, head: record.reviewDecision.head, contentFingerprint: record.reviewDecision.contentFingerprint };
+  }
+  return record;
+}
+
+async function prepareReviewInput({ record, adapters, stateRoot }) {
+  const baseline = firstCheckpoint(record);
+  if (typeof adapters.git?.inspectUnit !== 'function') {
+    throw Object.assign(new Error('review input preparation requires Git inspection'), { code: 'ADAPTER_MISSING' });
+  }
+  const target = await adapters.git.inspectUnit({ unit: record.unit, record });
+  if (!record.head || !record.contentFingerprint || target.head !== record.head || target.contentFingerprint !== record.contentFingerprint) {
+    throw Object.assign(new Error('review content changed since acceptance validation'), { code: 'STAGE_STALE' });
+  }
+  if (!baseline || typeof adapters.checkpoint?.inspectChanges !== 'function') {
+    if (record.diff != null && record.handoff != null) return record;
+    throw Object.assign(new Error('review input preparation requires a unit checkpoint'), { code: 'ADAPTER_MISSING' });
+  }
+  const actual = await inspectAttributedChanges({ record, adapters, stateRoot });
+  const inspected = await adapters.checkpoint.inspectChanges({ unit: record.unit, record,
+    checkpoint: baseline, firstCheckpoint: baseline, head: record.head,
+    exclude: record.policy?.checkpoint?.exclude ?? [], paths: actual.changedPaths });
+  if (typeof inspected.patch !== 'string') throw Object.assign(new Error('checkpoint adapter must return the review patch'), { code: 'ADAPTER_INVALID' });
+  if (digest(inspected.firstCheckpointDiff) !== digest(actual.inspected.firstCheckpointDiff)) {
+    throw Object.assign(new Error('review paths changed during input preparation'), { code: 'STAGE_STALE' });
+  }
+  const diffContent = { base: baseline, head: record.head, paths: actual.changedPaths, patch: inspected.patch };
+  const diff = await persistStageDocument(path.join(stateRoot, 'units', record.unit, 'stages', 'review.input.json'),
+    'diff', Buffer.from(`${JSON.stringify(diffContent, null, 2)}\n`));
+  const handoff = {
+    request: record.request, acceptance: record.acceptance, canon: record.canon,
+    changedPaths: actual.changedPaths, diff,
+    implementation: attemptsFor(record, 'implement').filter(attempt => attempt.endedAt).map(attempt => ({
+      attempt: attempt.n, summary: attempt.summary ?? null, outputDigest: attempt.outputDigest,
+      changedPaths: attempt.changedPaths ?? [],
+    })),
+    coverage: record.coverage ?? [], evidence: record.evidence ?? [],
+    assumptions: record.assumptions ?? [], openDecisions: record.openDecisions ?? [], next: record.next ?? null,
+  };
+  return { ...record, changedPaths: actual.changedPaths, findings: actual.findings, diff, handoff };
+}
+
+async function inspectAttributedChanges({ record, adapters, stateRoot }) {
+  const baseline = firstCheckpoint(record);
+  const inspected = await adapters.checkpoint.inspectChanges({ unit: record.unit, record,
+    checkpoint: baseline, firstCheckpoint: baseline, head: record.head, exclude: record.policy?.checkpoint?.exclude ?? [] });
+  const isolation = record.isolation ?? record.policy?.isolation ?? 'worktree';
+  const attributed = attributeChanges({ unit: record.unit, isolation,
+    firstCheckpointDiff: inspected.firstCheckpointDiff, attemptDiff: inspected.attemptDiff,
+    otherUnits: isolation === 'shared' ? await otherActiveUnits(stateRoot, record.unit, adapters) : [] });
+  const guard = scopeGuard({ goalClass: record.policy?.goal?.class, changedPaths: attributed.changedPaths,
+    scopePaths: record.scopePaths ?? [], productPaths: record.productPaths ?? record.goal?.productPaths ?? [] });
+  const findings = [...(record.findings ?? [])];
+  for (const finding of [...attributed.findings, ...(guard.finding ? [guard.finding] : [])]) {
+    if (!findings.some(previous => digest(previous) === digest(finding))) findings.push(finding);
+  }
+  return { inspected, changedPaths: attributed.changedPaths, findings };
+}
+
+function reviewInputChanged(input, target) {
+  return input.head !== target.head || input.contentFingerprint !== target.contentFingerprint
+    || digest(input.data.changedPaths) !== digest(target.changedPaths ?? [])
+    || input.data.diff?.digest !== target.diff?.digest
+    || digest(input.data.handoff?.changedPaths ?? []) !== digest(target.handoff?.changedPaths ?? []);
 }
 
 async function otherActiveUnits(stateRoot, currentUnit, adapters) {
@@ -171,7 +273,7 @@ async function runProgress(stateRoot, unit) {
   const record = await createUnitStateStore(stateRoot).read(unit);
   if (!record) throw Object.assign(new Error(`unit not found: ${unit}`), { code: 'UNIT_NOT_FOUND' });
   const progress = acceptanceProgress(record);
-  return formatCliResult({ code: 0, summary: `Unit ${unit} acceptance progress`, details: { unit, progress, kind: record.kind, canon: record.canon, acceptance: record.acceptance } });
+  return formatCliResult({ code: 0, summary: `Unit ${unit} acceptance progress`, details: { unit, revision: record.revision, progress, kind: record.kind, canon: record.canon, acceptance: record.acceptance } });
 }
 
 function usageError(message) {
@@ -202,7 +304,7 @@ export function parseUnitArgs(argv) {
   return { positional, options };
 }
 
-async function getStateRoot(options, cwd, adapters) {
+export async function getStateRoot(options, cwd, adapters) {
   if (options['state-root']) return path.resolve(cwd, options['state-root']);
   const result = await adapters.command('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd });
   if (result.exitCode !== 0) {
@@ -241,8 +343,9 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
     let opened;
     await store.update(unit, async current => {
       assertStageState(current, stage);
-      const target = stage === 'review' && current.kind === 'review'
+      let target = stage === 'review' && current.kind === 'review'
         ? (typeof current.targetUnit === 'string' ? await store.read(current.targetUnit) : null) : current;
+      if (stage === 'review') target = reviewSnapshot(target);
       if (stage === 'review' && current.kind === 'review'
         && (!target || target.state !== 'InReview' || !target.head || !target.contentFingerprint)) {
         const error = new Error('review target must exist in InReview with a current head and content fingerprint');
@@ -250,12 +353,34 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
         throw error;
       }
       const entry = (current.stages ?? []).find(item => item.name === stage);
-      const attempts = entry?.attempts ?? [];
+      let attempts = entry?.attempts ?? [];
       const active = attempts.find(item => !item.endedAt);
+      if (stage === 'review') {
+        const previousTarget = target;
+        target = await prepareReviewInput({ record: target, adapters, stateRoot });
+        if (current.kind === 'review' && (digest(previousTarget.changedPaths ?? []) !== digest(target.changedPaths)
+          || digest(previousTarget.findings ?? []) !== digest(target.findings ?? []))) {
+          target = await store.update(target.unit, existing => {
+            if (existing.revision !== previousTarget.revision) throw Object.assign(new Error('review target changed during input preparation'), { code: 'STAGE_STALE' });
+            return { ...existing, changedPaths: target.changedPaths, findings: target.findings, diff: target.diff, handoff: target.handoff,
+              accepted: null, reviewedHead: null, verdict: null,
+              reviewDecision: existing.reviewDecision ? { ...existing.reviewDecision, submissionId: null } : null };
+          });
+        }
+      }
       if (active) {
-        const error = new Error(`stage already open: ${stage} attempt ${active.n}`);
-        error.code = 'STAGE_ALREADY_OPEN';
-        throw error;
+        const scopeChange = stage === 'review' && current.kind === 'review'
+          ? scopeReviewChange(target, active.inputRevision) : null;
+        const previousInput = stage === 'review'
+          ? await readJsonFile(path.join(stateRoot, 'units', unit, active.inputPath), 'opened StageInput', 'STAGE_CONTRACT_INVALID') : null;
+        const targetChange = previousInput && reviewInputChanged(previousInput, target) ? { reviewInputChanged: true } : null;
+        if (!scopeChange && !targetChange) {
+          const error = new Error(`stage already open: ${stage} attempt ${active.n}`);
+          error.code = 'STAGE_ALREADY_OPEN';
+          throw error;
+        }
+        attempts = attempts.map(item => item === active ? { ...item, endedAt: adapters.now(),
+          result: 'superseded', ...scopeChange, ...targetChange } : item);
       }
       const attempt = 1 + Math.max(0, ...attempts.map(item => item.n));
       if (typeof adapters.checkpoint?.createCheckpoint !== 'function') {
@@ -263,9 +388,9 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
         error.code = 'ADAPTER_MISSING';
         throw error;
       }
-      const checkpoint = await createCheckpoint({
-        unit, stage, attempt, head: target.head, exclude: target.policy?.checkpoint?.exclude ?? [], adapter: adapters.checkpoint,
-      });
+      const legacy = stage === 'review' && current.kind !== 'review' && attempt === 1
+        && current.diff === null && current.handoff === null
+        && current.reviewDecision?.head === target.head && current.reviewDecision?.contentFingerprint === target.contentFingerprint;
       let inputRecord = target;
       if (stage === 'root-cause') {
         const references = target.failures ?? [];
@@ -308,7 +433,22 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
         throw error;
       }
       const file = path.join(stateRoot, 'units', unit, 'stages', `${stage}.${attempt}.input.json`);
-      await atomicWrite(file, created.input);
+      let pending;
+      try { pending = JSON.parse(await readFile(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (pending && digest(pending) !== digest(created.input)) {
+        throw Object.assign(new Error('pending stage input changed before checkpoint recovery'), { code: 'STAGE_STALE' });
+      }
+      if (!pending) await atomicWrite(file, created.input);
+      const checkpoint = await createCheckpoint({
+        unit, stage, attempt, head: target.head, inputDigest: inputCore.inputDigest, legacy,
+        exclude: target.policy?.checkpoint?.exclude ?? [], adapter: adapters.checkpoint,
+      });
+      if (stage === 'review') {
+        const checked = await adapters.git.inspectUnit({ unit: target.unit, record: target });
+        if (checked.head !== target.head || checked.contentFingerprint !== target.contentFingerprint) {
+          throw Object.assign(new Error('review content changed during checkpoint creation'), { code: 'STAGE_STALE' });
+        }
+      }
       opened = { attempt, file, inputRevision, inputDigest: inputCore.inputDigest, checkpoint: checkpoint.ref };
       const nextAttempts = [...attempts, {
         n: attempt, checkpoint: checkpoint.ref, checkpointCommit: checkpoint.commit, checkpointHead: checkpoint.head,
@@ -318,7 +458,11 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
       const stages = entry
         ? (current.stages ?? []).map(item => item.name === stage ? { ...item, attempts: nextAttempts } : item)
         : [...(current.stages ?? []), { name: stage, attempts: nextAttempts }];
-      return { ...current, stages };
+      return { ...current, ...(stage === 'review' ? {
+        ...(current.kind !== 'review' ? { head: target.head, contentFingerprint: target.contentFingerprint,
+          changedPaths: target.changedPaths, findings: target.findings } : {}),
+        diff: target.diff, handoff: target.handoff,
+      } : {}), stages };
     });
     return { code: 0, summary: `Opened ${stage} stage for ${unit}`, details: { unit, stage, attempt: opened.attempt, input: opened.file, checkpoint: opened.checkpoint, profile: profile.kind } };
   }
@@ -340,14 +484,17 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
     throw error;
   }
   const inputPath = path.join(stateRoot, 'units', unit, active.inputPath);
-  const input = await readJsonFile(inputPath, 'opened StageInput', 'STAGE_CONTRACT_INVALID');
+  const inputDocument = await readJsonDocument(inputPath, 'opened StageInput', 'STAGE_CONTRACT_INVALID');
+  const input = inputDocument.value;
   if (input.inputDigest !== active.inputDigest || input.attempt !== active.n) {
     const error = new Error(`opened ${stage} StageInput no longer matches the Unit Record`);
     error.code = 'STAGE_CONTRACT_INVALID';
     error.issues = [{ path: '$.inputDigest', keyword: 'binding', message: 'must match the recorded StageInput' }];
     throw error;
   }
-  const output = await readJsonFile(path.resolve(outputPath), 'StageOutput', 'STAGE_CONTRACT_INVALID');
+  const outputDocument = await readJsonDocument(path.resolve(outputPath), 'StageOutput', 'STAGE_CONTRACT_INVALID');
+  const output = outputDocument.value;
+  const outputSourceDigest = `sha256:${createHash('sha256').update(outputDocument.content).digest('hex')}`;
   const validation = validateStageOutput(contract, input, output);
   if (!validation.ok) {
     const error = new Error(`StageOutput violates ${stage} contract: ${validation.issues.map(issue => issue.path).join(', ')}`);
@@ -356,14 +503,27 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
     throw error;
   }
   const reviewTarget = stage === 'review' && current.kind === 'review'
-    ? (typeof current.targetUnit === 'string' ? await store.read(current.targetUnit) : null) : null;
+    ? reviewSnapshot(typeof current.targetUnit === 'string' ? await store.read(current.targetUnit) : null) : null;
   if (stage === 'review' && current.kind === 'review' && !reviewTarget) {
     const error = new Error(`review target not found: ${current.targetUnit ?? '<missing>'}`);
     error.code = 'REVIEW_TARGET_INVALID';
     throw error;
   }
   const reviewedRecord = reviewTarget ?? current;
+  if (reviewTarget && (input.unit !== unit || reviewTarget.unit === unit)) {
+    throw Object.assign(new Error('review must remain bound to its independent reviewer unit'), { code: 'REVIEW_TARGET_INVALID' });
+  }
+  const appliedReview = target => Boolean(reviewTarget && unit !== target.unit && input.unit === unit && output.status === 'done'
+    && target.reviewDecision?.reviewerUnit === unit && target.reviewDecision.attempt === input.attempt
+    && target.reviewDecision.inputDigest === input.inputDigest && target.reviewDecision.submissionId === output.submissionId
+    && target.reviewDecision.outputDigest === outputSourceDigest && target.reviewDecision.head === input.head
+    && target.reviewDecision.contentFingerprint === input.contentFingerprint
+    && target.verdict === output.verdict && target.reviewedHead === output.reviewedHead);
   if (stage === 'review') {
+    assertScopeReviewFresh(reviewedRecord, input);
+    if (input.head !== reviewedRecord.head || input.contentFingerprint !== reviewedRecord.contentFingerprint) {
+      throw Object.assign(new Error('opened review input no longer matches the current target'), { code: 'STAGE_STALE' });
+    }
     if (output.reviewedHead !== reviewedRecord.head) {
       const error = new Error('reviewedHead must match the current review target head');
       error.code = 'STAGE_CONTRACT_INVALID';
@@ -376,11 +536,18 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
       error.issues = [{ path: '$.verdict', keyword: 'finding', message: 'must-fix findings block ship' }];
       throw error;
     }
-    if (reviewTarget && (reviewTarget.state !== 'InReview' || !reviewTarget.head || !reviewTarget.contentFingerprint || input.targetUnit !== reviewTarget.unit
-      || input.head !== reviewTarget.head || input.contentFingerprint !== reviewTarget.contentFingerprint)) {
+    if ((reviewedRecord.state !== 'InReview' && !appliedReview(reviewedRecord)) || !reviewedRecord.head || !reviewedRecord.contentFingerprint || input.targetUnit !== reviewedRecord.unit
+      || input.head !== reviewedRecord.head || input.contentFingerprint !== reviewedRecord.contentFingerprint) {
       const error = new Error('review target changed after the review StageInput was opened');
       error.code = 'STAGE_STALE';
       throw error;
+    }
+    const live = await adapters.git?.inspectUnit?.({ unit: reviewedRecord.unit, record: reviewedRecord });
+    if (live && (live.head !== input.head || live.contentFingerprint !== input.contentFingerprint)) {
+      throw Object.assign(new Error('review content changed after the StageInput was opened'), { code: 'STAGE_STALE' });
+    }
+    if (reviewInputChanged(input, await prepareReviewInput({ record: reviewedRecord, adapters, stateRoot }))) {
+      throw Object.assign(new Error('review input omits or differs from the current attributed changes'), { code: 'STAGE_STALE' });
     }
   }
   if (Array.isArray(output.openDecisions)) {
@@ -409,10 +576,13 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
     attemptDiff: inspected.attemptDiff,
     otherUnits,
   });
+  if (current.kind === 'review' && (attributed.changedPaths.length || attributed.attemptPaths.length)) {
+    throw Object.assign(new Error('review units cannot change product files'), { code: 'REVIEW_CHANGED_FILES' });
+  }
   const guard = scopeGuard({
     goalClass: reviewedRecord.policy?.goal?.class,
     scopePaths: output.scopePaths ?? reviewedRecord.scopePaths ?? [],
-    productPaths: reviewedRecord.productPaths ?? reviewedRecord.goal?.productPaths ?? [],
+    productPaths: reviewedRecord.productPaths !== undefined ? reviewedRecord.productPaths : reviewedRecord.goal?.productPaths,
     changedPaths: attributed.changedPaths,
   });
   let diagnosisConfirmed = null;
@@ -450,19 +620,34 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
   }
   const to = targetState(current, stage, output);
   let targetUpdated = null;
+  let profileCompletion = null;
   if (reviewTarget && output.status === 'done') {
-    targetUpdated = await store.update(reviewTarget.unit, target => {
-      if (target.state !== 'InReview' || target.head !== input.head || target.contentFingerprint !== input.contentFingerprint) {
+    const { inputDigest, ...inputCore } = input;
+    if (digest(inputCore) !== inputDigest) throw Object.assign(new Error('review input content changed'), { code: 'STAGE_STALE' });
+    const inputRef = await persistStageDocument(inputPath, 'input', inputDocument.content);
+    const outputRef = await persistStageDocument(inputPath, 'output', outputDocument.content);
+    const replayed = new Error('review verdict is already applied');
+    try { targetUpdated = await store.update(reviewTarget.unit, target => {
+      target = reviewSnapshot(target);
+      assertScopeReviewFresh(target, input);
+      if (target.head !== input.head || target.contentFingerprint !== input.contentFingerprint) {
         const error = new Error('review target changed before the verdict could be recorded');
         error.code = 'STAGE_STALE';
         throw error;
       }
-      if (target.reviewDecision?.submissionId === output.submissionId) return target;
+      if (target.reviewDecision?.submissionId === output.submissionId) {
+        if (!appliedReview(target)) throw Object.assign(new Error('review submission identity was reused with different reviewer, input or output'), { code: 'STAGE_STALE' });
+        targetUpdated = target;
+        throw replayed;
+      }
+      if (target.state !== 'InReview') throw Object.assign(new Error('review target changed before the verdict could be recorded'), { code: 'STAGE_STALE' });
       const reviewDecision = {
         ...(target.reviewDecision ?? { required: true }),
         by: options.by === 'user' ? 'user' : (target.reviewDecision?.by ?? 'session'),
         head: target.head, contentFingerprint: target.contentFingerprint,
         submissionId: output.submissionId,
+        outputDigest: outputRef.digest,
+        reviewerUnit: unit, attempt: input.attempt, inputDigest: input.inputDigest,
       };
       const candidate = {
         ...target,
@@ -471,7 +656,17 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
         reviewDecision,
       };
       return output.verdict === 'fix' ? transitionRecord(candidate, 'Implementing') : candidate;
-    });
+    }); } catch (error) { if (error !== replayed) throw error; }
+    if (targetUpdated.reviewDecision?.submissionId !== output.submissionId || targetUpdated.reviewDecision.head !== input.head
+      || targetUpdated.reviewDecision.contentFingerprint !== input.contentFingerprint || targetUpdated.verdict !== output.verdict) {
+      throw Object.assign(new Error('review decision was not applied to the opened target'), { code: 'STAGE_STALE' });
+    }
+    const applied = { targetUnit: targetUpdated.unit, head: targetUpdated.reviewDecision.head,
+      contentFingerprint: targetUpdated.reviewDecision.contentFingerprint, submissionId: targetUpdated.reviewDecision.submissionId,
+      verdict: targetUpdated.verdict, findings: output.findings };
+    profileCompletion = { kind: 'review', targetUnit: targetUpdated.unit, input: inputRef, output: outputRef,
+      applied: await persistStageDocument(inputPath, 'applied', Buffer.from(`${JSON.stringify(applied)}\n`)),
+      attempt: active.n, submissionId: output.submissionId, head: input.head, contentFingerprint: input.contentFingerprint, verdict: output.verdict };
   }
   const targetProjection = targetUpdated
     ? await projectUnit(targetUpdated, adapters.tracker, createProjectionQueue(stateRoot, adapters))
@@ -487,7 +682,8 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
       attempts: (item.attempts ?? []).map(attempt => attempt.n === active.n ? {
         ...attempt,
         ...(output.status === 'needs-decision' ? {} : { endedAt: adapters.now() }),
-        result: output.status, outputDigest: digest(output), submissionId: output.submissionId,
+        result: output.status, summary: output.summary, outputDigest: digest(output), submissionId: output.submissionId,
+        ...(profileCompletion ? { outputRef: profileCompletion.output } : {}),
         changedPaths: attributed.attemptPaths,
       } : attempt),
     });
@@ -500,8 +696,12 @@ async function runStage({ stateRoot, contractsDir, unit, stage, options, adapter
     if (Array.isArray(writes.findings)) writes.findings = [...(next.findings ?? []), ...writes.findings];
     if (Array.isArray(writes.openDecisions)) writes.openDecisions = writes.openDecisions.map(item => ({ ...item, notifiedAt: null, answer: null }));
     const findings = [...(writes.findings ?? next.findings ?? []), ...attributed.findings, ...(guard.finding ? [guard.finding] : [])];
-    const candidate = { ...next, ...writes, stages, changedPaths: attributed.changedPaths, findings };
+    const candidate = { ...next, ...writes, ...(stage === 'implement' ? { diff: null, handoff: null } : {}),
+      stages, changedPaths: attributed.changedPaths, findings, ...(profileCompletion ? { profileCompletion } : {}) };
     return to === next.state ? candidate : transitionRecord(candidate, to);
+  });
+  if (profileCompletion && !updated.managedGoal) updated = await closeDeliveredUnit({
+    stateRoot, adapters, store, unit, adapter: adapters.tracker, queue: createProjectionQueue(stateRoot, adapters), now: () => adapters.now(), git: adapters.git,
   });
   let resolverCompleted = null;
   if (resolverCauseKey) {
@@ -544,6 +744,16 @@ async function runEffect({ stateRoot, unit, options, adapters, cwd }) {
     error.code = 'UNIT_NOT_FOUND';
     throw error;
   }
+  if (record.kind === 'ops') {
+    if (options.effect !== 'file.read') throw Object.assign(new Error('ops permits only approved file.read E0 observations'), { code: 'EFFECT_DENIED' });
+    const args = await readJsonFile(path.resolve(cwd, options.args), 'observation arguments', 'CLI_USAGE');
+    if (!args || typeof args.id !== 'string' || Object.keys(args).some(key => key !== 'id')) usageError('file.read accepts only the approved observation id');
+    const { policy } = resolvePolicy({ unit: record.policyOverrides ?? {}, project: record.policy ?? {} }, { nonInteractive: true });
+    const result = await runObservation({ stateRoot, store, unit, id: args.id, adapters, policy });
+    return { code: result.status === 'uncertain' ? 3 : 0, summary: `Observation ${args.id}: ${result.status}`,
+      details: { unit, effect: 'file.read', status: result.status, key: result.key } };
+  }
+  if (options.effect === 'file.read') throw Object.assign(new Error('file.read requires an approved ops request'), { code: 'EFFECT_DENIED' });
   if (!['Implementing', 'Accepted', 'Delivering'].includes(record.state)) {
     const error = new Error('effects require Implementing or an accepted approval target');
     error.code = 'EFFECT_DENIED';
@@ -576,12 +786,17 @@ async function runEffect({ stateRoot, unit, options, adapters, cwd }) {
     unit, effect: options.effect, args, policy, approvalRef: options.approval ?? null,
     context: { ...context, explicitUserInstruction: context.explicitUserInstruction === true },
     // Ledger first lets queued revocations commit; Unit custody orders execution against later revocations.
-    store: irreversible ? { withLock: (id, action) => ledgerStore.withLock(id, ledger => store.withLock(id, async current => {
-      await validateTarget(current);
-      await resolveEffectApproval({ record: current, effect: options.effect, args, approvalRef: options.approval, provider: adapters.provider });
-      await validateTarget(current);
+    store: { withLock: (id, action) => ledgerStore.withLock(id, ledger => store.withLock(id, async current => {
+      const latest = resolvePolicy({ unit: current.policyOverrides ?? {}, project: current.policy ?? {} }, { nonInteractive: true }).policy;
+      const allowed = authorizeEffect(latest, options.effect, context);
+      if (!allowed.allowed) throw Object.assign(new Error(allowed.reason), { code: 'EFFECT_DENIED' });
+      if (irreversible) {
+        await validateTarget(current);
+        await resolveEffectApproval({ record: current, effect: options.effect, args, approvalRef: options.approval, provider: adapters.provider });
+        await validateTarget(current);
+      } else if (current.state !== 'Implementing') throw Object.assign(new Error('ordinary effects require the current Implementing state'), { code: 'EFFECT_DENIED' });
       return await action(ledger);
-    })) } : ledgerStore,
+    })) },
     adapter: { ...adapters.effect, now: () => adapters.now() },
   });
   return { code: result.status === 'uncertain' ? 3 : 0, summary: `Effect ${options.effect}: ${result.status}`, details: { unit, effect: options.effect, status: result.status, key: result.key } };
@@ -613,7 +828,7 @@ async function runFailure({ stateRoot, unit, options, adapters }) {
   return {
     code: ['stop', 'defer'].includes(result.decision.action) ? 3 : 0,
     summary: `Failure ${result.decision.action}: ${unit}`,
-    details: { unit, failureId: result.failure.id, action: result.decision.action, class: result.failure.class, causeKey: result.failure.causeKey, state: result.record.state, failureRef: result.reference },
+    details: { unit, failureId: result.failure.id, action: result.decision.action, class: result.failure.class, causeKey: result.failure.causeKey, state: result.record.state, failureRef: result.reference, ...(result.failure.resumeCondition ? { resumeCondition: result.failure.resumeCondition } : {}) },
   };
 }
 
@@ -661,13 +876,17 @@ async function runSessionFinish({ stateRoot, unit, options, adapters }) {
 
 function gateEvidenceAdapter(store, unit, adapters, record) {
   return {
-    latest: async gate => (await store.read(unit)).evidence?.filter(item => item.gate === gate).at(-1) ?? null,
-    run: gate => adapters.gates.run(gate, { unit, record }),
+    latest: async gate => {
+      const prior=(await store.read(unit)).evidence?.filter(item => item.gate === gate).at(-1) ?? null;
+      if (prior?.execution?.kind === 'isolated-snapshot-v1' && !(await validCapturedReport(prior))) return {...prior,status:'stale',covers:[]};
+      return prior;
+    },
+    run: async () => { throw Object.assign(new Error('gate execution is not configured'),{code:'ADAPTER_MISSING'}); },
     persist: async (gate, update) => {
       let evidence;
       await store.update(unit, current => {
         evidence = update(current.evidence?.filter(item => item.gate === gate).at(-1) ?? null);
-        const updated = { ...current, evidence: [...(current.evidence ?? []).filter(item => item.gate !== evidence.gate), evidence] };
+        const updated = { ...current, evidence: [...(current.evidence ?? []), evidence] };
         if (!current.accepted || !hasInvalidEvidence(updated.evidence)) return updated;
         Object.assign(updated, { accepted: null, reviewDecision: null, reviewedHead: null, verdict: null, deliveryResult: null, terminalProjection: null });
         if (['Accepted', 'Delivering', 'Delivered'].includes(current.state)) return transitionRecord(updated, 'SelfGated');
@@ -680,15 +899,45 @@ function gateEvidenceAdapter(store, unit, adapters, record) {
   };
 }
 
-async function runEvidenceRerun({ stateRoot, unit, gateId, adapters }) {
+async function validCapturedReport(record) {
+  if (typeof record?.report !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(record.digest ?? '')) return false;
+  try { return `sha256:${createHash('sha256').update(await readFile(record.report)).digest('hex')}` === record.digest; }
+  catch { return false; }
+}
+
+function invalidateGate(current, gateId) {
+  const prior = current.evidence?.findLast(item => item.gate === gateId);
+  const updated = { ...current, evidence: prior ? [...current.evidence, { ...prior, status: 'stale', covers: [] }] : current.evidence,
+    accepted: null, reviewDecision: null, reviewedHead: null, verdict: null, deliveryResult: null, terminalProjection: null };
+  return ['InReview', 'Accepted'].includes(current.state) ? transitionRecord(updated, 'SelfGated') : updated;
+}
+
+async function runIsolatedGate({gate,stateRoot,unit,adapters,cwd}) {
+  if (typeof adapters.command !== 'function') throw Object.assign(new Error('isolated gate execution requires the core command adapter'),{code:'ADAPTER_MISSING'});
+  const directory=await mkdtemp(path.join(os.tmpdir(),'forge-gate-'));
+  try {
+    const execution=await executeCapturedGate({gate,directory,sourceRoot:cwd,command:adapters.command});
+    const parsed=capturedGateReport({gate,execution,reportPath:'captured'});
+    const reportPath=await persistCapturedReport({stateRoot:path.resolve(stateRoot),unit,content:execution.stdout});
+    return {...parsed,reportPath};
+  } finally {await rm(directory,{recursive:true,force:true});}
+}
+
+async function runEvidenceRerun({ stateRoot, unit, gateId, adapters, cwd }) {
   const store = createUnitStateStore(stateRoot);
   const record = await store.read(unit);
   if (!record) throw Object.assign(new Error(`unit not found: ${unit}`), { code: 'UNIT_NOT_FOUND' });
-  if (typeof adapters.gates?.describe !== 'function' || typeof adapters.gates?.run !== 'function') {
+  if (typeof adapters.gates?.describe !== 'function') {
     throw Object.assign(new Error('evidence rerun requires a gate adapter'), { code: 'ADAPTER_MISSING' });
   }
   const gate = await adapters.gates.describe(gateId, { unit, record });
   if (!gate || gate.id !== gateId) throw Object.assign(new Error(`gate adapter did not describe ${gateId}`), { code: 'ADAPTER_INVALID' });
+  let applicabilityBytes;
+  if (gate.applicability) {
+    applicabilityBytes = await readFile(path.join(cwd, 'package.json'));
+    const described = gate.files?.filter(file => file.path === 'package.json');
+    if (described?.length !== 1 || !applicabilityBytes.equals(Buffer.from(described[0].content))) throw Object.assign(new Error(`gate ${gateId} applicability does not match project package.json`), { code: 'ADAPTER_INVALID' });
+  }
   const fingerprint = gateFingerprint(gate);
   const adapter = gateEvidenceAdapter(store, unit, adapters, record);
   const prior = await adapter.latest(gateId);
@@ -696,42 +945,107 @@ async function runEvidenceRerun({ stateRoot, unit, gateId, adapters }) {
     throw Object.assign(new Error('independent rerun requires existing evidence with the same inputs'), { code: 'EVIDENCE_STALE' });
   }
   adapter.run = async () => {
-    const result = await adapters.gates.run(gate, { unit, record });
+    const result = gate.applicability
+      ? { exit: 0, ok: true, report: applicabilityBytes.toString('utf8'), reportPath: 'package.json', covers: [] }
+      : await runIsolatedGate({gate,stateRoot,unit,adapters,cwd});
     const checked = await adapters.gates.describe(gateId, { unit, record });
-    if (!checked || checked.id !== gateId || gateFingerprint(checked) !== fingerprint) {
+    if (!checked || checked.id !== gateId || gateFingerprint(checked) !== fingerprint
+      || gate.applicability && !(await readFile(path.join(cwd, 'package.json'))).equals(applicabilityBytes)) {
       return { ...result, exit: 1, ok: false, failureClass: 'harness' };
     }
     return result;
   };
-  const outcome = await runGate({ gate, fingerprint, adapter, independent: true });
-  return formatCliResult({ code: outcome.nondeterministic ? 4 : outcome.pending ? 3 : outcome.record.status === 'passed' ? 0 : 1,
+  let outcome;
+  try {
+    const assertInputs = await captureGateInputs({ files: gate.files, sourceRoot: cwd });
+    outcome = await runGate({ gate, fingerprint, adapter, independent: true, enforceSnapshot: true });
+    await assertInputs();
+  } catch (error) {
+    await store.update(unit, current => invalidateGate(current, gateId));
+    throw error;
+  }
+  return formatCliResult({ code: outcome.nondeterministic ? 4 : outcome.pending ? 3 : ['passed','not-applicable'].includes(outcome.record.status) ? 0 : 1,
     summary: `Evidence ${gateId}: ${outcome.record.status}`, details: { unit, ...outcome } });
 }
 
-async function runAcceptance({ stateRoot, unit, adapters }) {
+async function runAcceptance({ stateRoot, unit, adapters, cwd }) {
   const store = createUnitStateStore(stateRoot);
   let record = await store.read(unit);
   if (!record) throw Object.assign(new Error(`unit not found: ${unit}`), { code: 'UNIT_NOT_FOUND' });
   if (!['SelfGated', 'InReview', 'Accepted'].includes(record.state)) {
     throw Object.assign(new Error(`acceptance cannot run while unit is ${record.state}`), { code: 'INVALID_TRANSITION' });
   }
-  if (typeof adapters.git?.inspectUnit !== 'function' || typeof adapters.gates?.describe !== 'function' || typeof adapters.gates?.run !== 'function') {
+  if (typeof adapters.git?.inspectUnit !== 'function' || typeof adapters.gates?.describe !== 'function') {
     throw Object.assign(new Error('acceptance requires Git and gate adapters'), { code: 'ADAPTER_MISSING' });
   }
   const profile = selectProfile(record.kind);
   const { policy } = resolvePolicy({ unit: record.policyOverrides ?? {}, project: record.policy ?? {} }, { nonInteractive: true });
+  const policyDigest = digest({ policy, epoch: record.policyChanges?.at(-1)?.revision ?? 0 });
+  const policyMatches = current => digest({ policy: resolvePolicy({ unit: current.policyOverrides ?? {}, project: current.policy ?? {} }, { nonInteractive: true }).policy,
+    epoch: current.policyChanges?.at(-1)?.revision ?? 0 }) === policyDigest;
   const target = await adapters.git.inspectUnit({ unit, record });
   if (typeof target?.head !== 'string' || !target.head || typeof target.contentFingerprint !== 'string' || !target.contentFingerprint) {
     throw Object.assign(new Error('Git adapter must return the unit head and content fingerprint'), { code: 'ADAPTER_INVALID' });
   }
+  if (firstCheckpoint(record) && typeof adapters.checkpoint?.inspectChanges === 'function') {
+    const actual = await inspectAttributedChanges({ record: { ...record, head: target.head }, adapters, stateRoot });
+    if (digest(record.changedPaths ?? []) !== digest(actual.changedPaths) || digest(record.findings ?? []) !== digest(actual.findings)) {
+      record = await store.update(unit, current => {
+        if (current.revision !== record.revision) throw Object.assign(new Error('unit changed during path attribution'), { code: 'STAGE_STALE' });
+        const updated = { ...current, changedPaths: actual.changedPaths, findings: actual.findings,
+          diff: null, handoff: null, accepted: null, reviewedHead: null, verdict: null, reviewDecision: null };
+        return ['Accepted', 'InReview'].includes(current.state) ? transitionRecord(updated, 'SelfGated') : updated;
+      });
+    }
+  }
   const gateFingerprints = new Map();
+  const gateInputs = new Map();
   for (const gateId of profile.gates) {
     const gate = await adapters.gates.describe(gateId, { unit, record });
     if (!gate || gate.id !== gateId) throw Object.assign(new Error(`gate adapter did not describe ${gateId}`), { code: 'ADAPTER_INVALID' });
+    let applicabilityBytes;
+    if (gate.applicability) {
+      const actual = await readFile(path.join(cwd, 'package.json'));
+      applicabilityBytes = actual;
+      const described = gate.files?.filter(file => file.path === 'package.json');
+      if (described?.length !== 1 || !actual.equals(Buffer.from(described[0].content))) throw Object.assign(new Error(`gate ${gateId} applicability does not match project package.json`), { code: 'ADAPTER_INVALID' });
+    }
     const fingerprint = gateFingerprint(gate);
     if (!fingerprint) throw Object.assign(new Error(`gate ${gateId} has no fingerprint inputs`), { code: 'ADAPTER_INVALID' });
     gateFingerprints.set(gateId, fingerprint);
-    await runGate({ gate, fingerprint, adapter: gateEvidenceAdapter(store, unit, adapters, record) });
+    const gateAdapter = gateEvidenceAdapter(store, unit, adapters, record);
+    const executeGate = gate.applicability
+      ? async () => ({ exit: 0, ok: true, report: applicabilityBytes.toString('utf8'), reportPath: 'package.json', covers: [] })
+      : async () => runIsolatedGate({gate,stateRoot,unit,adapters,cwd});
+    gateAdapter.run = async currentGate => {
+      const result = await executeGate(currentGate);
+      const checked = await adapters.gates.describe(gateId, { unit, record });
+      if (!checked || checked.id !== gateId || gateFingerprint(checked) !== fingerprint
+        || gate.applicability && !(await readFile(path.join(cwd, 'package.json'))).equals(applicabilityBytes)) {
+        return { ...result, exit: 1, ok: false, failureClass: 'harness' };
+      }
+      return result;
+    };
+    try {
+      const assertInputs = await captureGateInputs({ files: gate.files, sourceRoot: cwd });
+      gateInputs.set(gateId, assertInputs);
+      await runGate({ gate, fingerprint, adapter: gateAdapter, enforceSnapshot: true });
+      await assertInputs();
+    } catch (error) {
+      await store.update(unit, current => invalidateGate(current, gateId));
+      throw error;
+    }
+    const checkedGate = await adapters.gates.describe(gateId, { unit, record });
+    if (!checkedGate || checkedGate.id !== gateId || gateFingerprint(checkedGate) !== fingerprint
+      || gate.applicability && !(await readFile(path.join(cwd, 'package.json'))).equals(applicabilityBytes)) {
+      await store.update(unit, current => {
+        const previous=current.evidence?.filter(item=>item.gate === gateId).at(-1);
+        const updated = { ...current, evidence: previous ? [...(current.evidence ?? []),{...previous,status:'stale',covers:[]}] : current.evidence,
+          accepted: null, reviewDecision: null, reviewedHead: null, verdict: null };
+        return ['InReview', 'Accepted'].includes(current.state) ? transitionRecord(updated, 'SelfGated') : updated;
+      });
+      throw Object.assign(new Error(`gate ${gateId} inputs changed during execution`), { code: 'EVIDENCE_STALE' });
+    }
     record = await store.read(unit);
   }
   const checkedTarget = await adapters.git.inspectUnit({ unit, record });
@@ -739,6 +1053,9 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
     kind: record.kind, policy, findings: record.findings ?? [], failures: record.failures ?? [],
     evidence: record.evidence ?? [], requiredGates: profile.gates,
   });
+  if (policy.review.mode === 'none' && profile.gates.some(id => record.evidence?.findLast(item => item.gate === id)?.status === 'not-applicable')) {
+    return formatCliResult({ code: 1, summary: 'Applicability requires independent review; configure the missing check or explicitly change the review policy', details: { unit, state: record.state, reason: 'incompatible applicability and review policy' } });
+  }
   const triggers = Object.fromEntries(['risk-kind', 'out-of-scope', 'unproven-gate', 'repeated-signature']
     .map(name => [name, reviewResolution.triggeredBy.includes(name)]));
   const reviewDecision = {
@@ -758,7 +1075,7 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
     acceptance: record.acceptance ?? [], evidence: record.evidence ?? [], requiredGates: profile.gates,
     head: target.head, contentFingerprint: target.contentFingerprint,
     currentHead: checkedTarget?.head, currentContentFingerprint: checkedTarget?.contentFingerprint,
-    reviewRequired: reviewResolution.required, review,
+    reviewRequired: reviewResolution.required, review, findings: record.findings ?? [], enforceSnapshot:true,
   });
   if (!evaluation.ok && evaluation.nextState === 'SelfGated') {
     record = await store.update(unit, current => {
@@ -768,14 +1085,18 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
     return formatCliResult({ code: 1, summary: 'Accepted target changed and requires revalidation', details: { unit, state: record.state, reason: evaluation.reason } });
   }
   if (reviewResolution.required && evaluation.reason === 'matching ship review is required') {
-    if (record.state === 'SelfGated' || record.state === 'Accepted') {
-      record = await store.update(unit, current => {
-        const updated = { ...current, reviewDecision, accepted: null };
-        const inReview = current.state === 'Accepted' ? transitionRecord(transitionRecord(updated, 'SelfGated'), 'InReview') : transitionRecord(updated, 'InReview');
-        return inReview;
-      });
-    }
-    else record = await store.update(unit, current => ({ ...current, reviewDecision }));
+    let policyChanged = false;
+    record = await store.update(unit, current => {
+      if (!policyMatches(current)) { policyChanged = true; return current; }
+      const targetChanged = current.head !== target.head || current.contentFingerprint !== target.contentFingerprint;
+      const updated = { ...current, head: target.head, contentFingerprint: target.contentFingerprint,
+        ...(targetChanged ? { diff: null, handoff: null, reviewedHead: null, verdict: null } : {}),
+        reviewDecision, accepted: null };
+      if (current.state === 'InReview') return updated;
+      return current.state === 'Accepted'
+        ? transitionRecord(transitionRecord(updated, 'SelfGated'), 'InReview') : transitionRecord(updated, 'InReview');
+    });
+    if (policyChanged) return formatCliResult({ code: 1, summary: 'Policy changed during acceptance; revalidation is required', details: { unit, state: record.state } });
     return formatCliResult({ code: 20, summary: `Independent ${reviewResolution.by} review is required`, details: { unit, state: record.state, reviewDecision } });
   }
   if (!evaluation.ok) {
@@ -786,6 +1107,7 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
   let commitFailure = null;
   let acceptedCoverage = evaluation.coverage;
   record = await store.update(unit, async current => {
+    if (!policyMatches(current)) { commitFailure = 'Policy changed during acceptance; revalidation is required'; return current; }
     const finalTarget = await adapters.git.inspectUnit({ unit, record: current });
     if (finalTarget?.head !== target.head || finalTarget?.contentFingerprint !== target.contentFingerprint
       || policy.delivery !== 'none' && ['repo', 'branch', 'tree', 'indexTree', 'headTree', 'base'].some(field => finalTarget?.[field] !== target[field])) {
@@ -796,6 +1118,15 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
         accepted: null, reviewDecision: null,
       };
       return current.state === 'SelfGated' ? updated : transitionRecord(updated, 'SelfGated');
+    }
+    for (const id of profile.gates) {
+      try { await gateInputs.get(id)(); }
+      catch { commitFailure = `Gate ${id} live inputs changed during acceptance`; return invalidateGate(current, id); }
+      const described = await adapters.gates.describe(id, { unit, record: current });
+      if (!described || described.id !== id || gateFingerprint(described) !== gateFingerprints.get(id)) { commitFailure = `Gate ${id} inputs changed during acceptance`; return invalidateGate(current, id); }
+      if (described.applicability && !(await readFile(path.join(cwd, 'package.json'))).equals(Buffer.from(described.files.find(file => file.path === 'package.json').content))) { commitFailure = `Gate ${id} project configuration changed during acceptance`; return invalidateGate(current, id); }
+      const proof=current.evidence?.filter(item=>item.gate === id).at(-1);
+      if (!described.applicability && !(await validCapturedReport(proof))) { commitFailure = `Gate ${id} captured report changed during acceptance`; return invalidateGate(current, id); }
     }
     const currentReviewResolution = resolveReview({
       kind: current.kind, policy, findings: current.findings ?? [], failures: current.failures ?? [],
@@ -808,7 +1139,7 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
       acceptance: current.acceptance ?? [], evidence: current.evidence ?? [], requiredGates: profile.gates,
       head: target.head, contentFingerprint: target.contentFingerprint,
       currentHead: finalTarget.head, currentContentFingerprint: finalTarget.contentFingerprint,
-      reviewRequired: currentReviewResolution.required,
+      reviewRequired: currentReviewResolution.required, findings: current.findings ?? [], enforceSnapshot:true,
       review: current.reviewedHead ? {
         verdict: current.verdict, head: current.reviewedHead, contentFingerprint: current.reviewDecision?.contentFingerprint,
         findings: current.findings ?? [], verdictBy: current.reviewDecision?.by ?? 'session',
@@ -824,6 +1155,10 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
       ...(policy.delivery !== 'none' ? acceptedDeliveryMetadata(target) : {}) };
     const currentReviewDecision = { ...reviewDecision, required: currentReviewResolution.required, by: currentReviewResolution.by,
       triggers: Object.fromEntries(Object.keys(triggers).map(name => [name, currentReviewResolution.triggeredBy.includes(name)])) };
+    for (const [id, assertInputs] of gateInputs) {
+      try { await assertInputs(); }
+      catch { commitFailure = `Gate ${id} live inputs changed during acceptance`; return invalidateGate(current, id); }
+    }
     const updated = { ...current, head: target.head, contentFingerprint: target.contentFingerprint, accepted, reviewDecision: currentReviewDecision };
     return current.state === 'Accepted' ? updated : transitionRecord(updated, 'Accepted');
   });
@@ -836,7 +1171,7 @@ async function runAcceptance({ stateRoot, unit, adapters }) {
   return formatCliResult({ code: 0, summary: `Unit ${unit} accepted`, details: { unit, state: record.state, accepted: record.accepted, coverage: acceptedCoverage, ...(projection ? { tracker: projection.status } : {}) } });
 }
 
-async function runUnitStart({ stateRoot, unit, options, cwd }) {
+async function runUnitStart({ stateRoot, unit, options, cwd, managedGoal }) {
   if (!options.request) usageError('unit start requires --request <file>');
   const request = await readJsonFile(path.resolve(cwd, options.request), 'unit start request', 'CLI_USAGE');
   if (!request || typeof request !== 'object' || Array.isArray(request)
@@ -852,6 +1187,7 @@ async function runUnitStart({ stateRoot, unit, options, cwd }) {
     throw error;
   }
   const profile = selectProfile(request.kind);
+  if (request.kind === 'ops') validateObservations(request.observations);
   if ((request.policyOverrides !== undefined && (!request.policyOverrides || typeof request.policyOverrides !== 'object' || Array.isArray(request.policyOverrides)))
     || (request.userOverrides !== undefined && (!request.userOverrides || typeof request.userOverrides !== 'object' || Array.isArray(request.userOverrides)))) {
     const error = new Error('unit and user policy overrides must be objects');
@@ -868,7 +1204,9 @@ async function runUnitStart({ stateRoot, unit, options, cwd }) {
   const previous = await store.read(unit);
   if (previous) {
     if (previous.kind !== request.kind || previous.request?.text !== request.request.text
-      || previous.request?.userInputRef !== request.request.userInputRef) {
+      || previous.request?.userInputRef !== request.request.userInputRef
+      || managedGoal && digest(previous.managedGoal ?? null) !== digest(managedGoal)
+      || request.kind === 'ops' && digest(previous.observations) !== digest(request.observations)) {
       const error = new Error(`unit already exists with a different start request: ${unit}`);
       error.code = 'UNIT_START_CONFLICT';
       throw error;
@@ -887,7 +1225,9 @@ async function runUnitStart({ stateRoot, unit, options, cwd }) {
   const state = request.kind === 'review' ? 'InReview' : 'Scoped';
   const record = await store.create({
     schema: 'harness.unit/1', unit, kind: request.kind, state,
+    ...(managedGoal ? { managedGoal } : {}),
     request: { text: request.request.text, userInputRef: request.request.userInputRef },
+    ...(request.kind === 'ops' ? { observations: request.observations } : {}),
     ...(request.targetUnit ? { targetUnit: request.targetUnit } : {}),
     goal: { class: policy.policy.goal.class, source: policy.policySources['goal.class'] },
     policy: policy.policy, policySources: policy.policySources,
@@ -929,7 +1269,7 @@ async function runDecision({ stateRoot, unit, action, options, adapters }) {
   });
 }
 
-export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contractsDir = path.resolve('skills'), adapters } = {}) {
+export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contractsDir = path.resolve('skills'), adapters, finalizationPlanDigest, managedGoal } = {}) {
   try {
     if (!adapters) usageError('unit driver adapters are required');
     const parsed = parseUnitArgs(argv);
@@ -939,10 +1279,41 @@ export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contrac
       const [unit] = rest;
       if (subcommand !== 'rerun' || rest.length !== 1 || !unit || !parsed.options.gate) usageError('usage: evidence rerun <unit> --gate <id>');
       const effectiveRoot = stateRoot ? path.resolve(stateRoot) : await getStateRoot(parsed.options, cwd, adapters);
-      return await runEvidenceRerun({ stateRoot: effectiveRoot, unit, gateId: parsed.options.gate, adapters });
+      return await runEvidenceRerun({ stateRoot: effectiveRoot, unit, gateId: parsed.options.gate, adapters, cwd });
     }
-    if (noun !== 'unit' || !['start', 'stage', 'effect', 'close', 'reconcile', 'fail', 'retry', 'resume', 'finish', 'decision', 'accept', 'progress', 'approval'].includes(subcommand)) usageError('usage: unit start <unit> --request <file>, unit stage open|submit <unit> <stage>, unit approval record <unit> --request <file> --user-input <ref>, unit effect|fail|retry|resume|close|reconcile|finish|decision|accept|progress');
+    if (noun !== 'unit' || !['start', 'scope', 'policy', 'finding', 'stage', 'effect', 'close', 'reconcile', 'fail', 'retry', 'resume', 'finish', 'finalize', 'stop', 'decision', 'accept', 'progress', 'approval'].includes(subcommand)) usageError('usage: unit start <unit> --request <file>, unit policy change <unit> --request <file> --user-input <ref>, unit scope amend|supplement <unit> --request <file> --user-input <ref>, unit finding resolve <unit> --request <file> --user-input <ref>, unit stage open|submit <unit> <stage>, unit approval record <unit> --request <file> --user-input <ref>, unit effect|fail|retry|resume|close|reconcile|finish|finalize|stop|decision|accept|progress');
     const effectiveRoot = stateRoot ? path.resolve(stateRoot) : await getStateRoot(parsed.options, cwd, adapters);
+    if (subcommand === 'policy') {
+      const [action, unit] = rest;
+      if (action !== 'change' || rest.length !== 2 || !unit || !parsed.options.request || !parsed.options['user-input']) usageError('unit policy change requires <unit> --request <file> --user-input <ref>');
+      const request = await readJsonFile(path.resolve(cwd, parsed.options.request), 'policy change request', 'CLI_USAGE');
+      const change = await changeUnitPolicy({ stateRoot: effectiveRoot, store: createUnitStateStore(effectiveRoot), unit, request,
+        userInputRef: parsed.options['user-input'], adapters });
+      return formatCliResult({ code: 0, summary: `Policy changed for ${unit}; acceptance is required`, details: { unit, change } });
+    }
+    if (subcommand === 'finding') {
+      const [action, unit] = rest;
+      if (action !== 'resolve' || rest.length !== 2 || !unit || !parsed.options.request || !parsed.options['user-input']) usageError('unit finding resolve requires <unit> --request <file> --user-input <ref>');
+      const request = await readJsonFile(path.resolve(cwd, parsed.options.request), 'finding resolution request', 'CLI_USAGE');
+      const contract = await readJsonFile(contractFile(contractsDir, 'review'), 'review contract', 'STAGE_CONTRACT_INVALID');
+      const resolution = await resolveFindings({ store: createUnitStateStore(effectiveRoot), stateRoot: effectiveRoot, unit, request,
+        userInputRef: parsed.options['user-input'], adapters, cwd, contract });
+      return formatCliResult({ code: 0, summary: `Findings resolved for ${unit}`, details: { unit, resolution } });
+    }
+    if (subcommand === 'scope') {
+      const [action, unit] = rest;
+      if (action === 'recheck') {
+        if (rest.length !== 2 || !unit || parsed.options.request || parsed.options['user-input']) usageError('unit scope recheck requires only <unit>');
+        const recheck = await recheckScope({ store: createUnitStateStore(effectiveRoot), unit, adapters });
+        return formatCliResult({ code: 0, summary: `Scope rechecked for ${unit}`, details: { unit, recheck } });
+      }
+      if (!['amend', 'supplement'].includes(action) || rest.length !== 2 || !unit || !parsed.options.request || !parsed.options['user-input']) usageError('unit scope amend|supplement requires <unit> --request <file> --user-input <ref>');
+      const request = await readJsonFile(path.resolve(cwd, parsed.options.request), 'scope request', 'CLI_USAGE');
+      const result = await (action === 'amend' ? amendScope : supplementScope)({ store: createUnitStateStore(effectiveRoot), unit, request,
+        userInputRef: parsed.options['user-input'], adapters, cwd });
+      return formatCliResult({ code: 0, summary: `Scope ${action === 'amend' ? 'amendment' : 'supplement'} recorded for ${unit}`,
+        details: { unit, [action === 'amend' ? 'amendment' : 'supplement']: result } });
+    }
     if (subcommand === 'approval') {
       const [action, unit] = rest;
       if (action !== 'record' || !unit || !parsed.options.request || !parsed.options['user-input']) usageError('unit approval record requires <unit> --request <file> --user-input <ref>');
@@ -953,7 +1324,7 @@ export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contrac
     if (subcommand === 'start') {
       const [unit] = rest;
       if (!unit) usageError('unit start requires <unit>');
-      return formatCliResult(await runUnitStart({ stateRoot: effectiveRoot, unit, options: parsed.options, cwd }));
+      return formatCliResult(await runUnitStart({ stateRoot: effectiveRoot, unit, options: parsed.options, cwd, managedGoal }));
     }
     if (subcommand === 'effect') {
       const [unit] = rest;
@@ -973,6 +1344,21 @@ export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contrac
       const result = await runSessionFinish({ stateRoot: effectiveRoot, unit, options: parsed.options, adapters });
       return formatCliResult(result);
     }
+    if (subcommand === 'finalize') {
+      const [unit] = rest;
+      if (!unit || rest.length !== 1) usageError('unit finalize requires <unit>');
+      const { code, summary, ...details } = await finalizeSessionUnit({ stateRoot: effectiveRoot,
+        store: createUnitStateStore(effectiveRoot), unit, adapters, expectedPlanDigest: finalizationPlanDigest });
+      return formatCliResult({ code, summary, details });
+    }
+    if (subcommand === 'stop') {
+      const [unit] = rest;
+      if (!unit || rest.length !== 1 || !parsed.options.request) usageError('unit stop requires <unit> --request <file>');
+      const request = await readJsonFile(path.resolve(cwd, parsed.options.request), 'stopped result request', 'CLI_USAGE');
+      const { code, summary, ...details } = await publishStoppedSessionUnit({ stateRoot: effectiveRoot,
+        store: createUnitStateStore(effectiveRoot), unit, resultFields: request.resultFields, parentRuntime: request.parentRuntime, adapters });
+      return formatCliResult({ code, summary, details });
+    }
     if (subcommand === 'decision') {
       const [action, unit] = rest;
       if (!unit) usageError('unit decision requires notify|resolve <unit>');
@@ -981,7 +1367,7 @@ export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contrac
     if (subcommand === 'accept') {
       const [unit] = rest;
       if (!unit) usageError('unit accept requires <unit>');
-      return await runAcceptance({ stateRoot: effectiveRoot, unit, adapters });
+      return await runAcceptance({ stateRoot: effectiveRoot, unit, adapters, cwd });
     }
     if (subcommand === 'progress') {
       const [unit] = rest;
@@ -1002,7 +1388,7 @@ export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contrac
       const store = createUnitStateStore(effectiveRoot);
       const record = await closeDeliveredUnit({
         store, unit, adapter: adapters.tracker,
-        queue: createProjectionQueue(effectiveRoot, adapters), now: () => adapters.now(), git: adapters.git,
+        queue: createProjectionQueue(effectiveRoot, adapters), now: () => adapters.now(), git: adapters.git, stateRoot: effectiveRoot, adapters,
       });
       return formatCliResult({
         code: record.state === 'Closed' ? 0 : record.state === 'SelfGated' ? 1 : 3,
@@ -1015,7 +1401,7 @@ export async function runUnitCli(argv, { cwd = process.cwd(), stateRoot, contrac
       if (!unit) usageError('unit reconcile requires <unit>');
       const store = createUnitStateStore(effectiveRoot);
       const outcomes = await reconcileProjectionQueue({
-        queue: createProjectionQueue(effectiveRoot, adapters), store, adapter: adapters.tracker, git: adapters.git,
+        queue: createProjectionQueue(effectiveRoot, adapters), store, adapter: adapters.tracker, git: adapters.git, stateRoot: effectiveRoot, adapters,
       });
       return formatCliResult({ code: outcomes.some(item => item.status === 'queued') ? 3 : 0, summary: `Reconciled ${outcomes.length} tracker projection(s)`, details: { unit, outcomes } });
     }

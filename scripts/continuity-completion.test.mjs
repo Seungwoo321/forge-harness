@@ -61,3 +61,12 @@ test('AC-2: stale completion cannot close its owner after goal work changes', as
   await assert.rejects(fenceGoalClose({continuityStore,unitStore,unit:'u2',plan,completion,action:async()=>calls++}),{code:'GOAL_INCOMPLETE'});
   assert.equal(calls,1);
 });
+
+test('read-only profiles cannot supply a product criterion even with copied acceptance fields', async () => {
+  for (const kind of ['review', 'ops']) {
+    const units = new Map([['u1', { ...accepted('Closed','A1'), kind }], ['u2', accepted('Accepted','A2')]]);
+    await assert.rejects(validateGoalCompletion({
+      continuity, unit:'u2', proof, unitStore:{read:async id => units.get(id)},
+    }), {code:'GOAL_INCOMPLETE'});
+  }
+});

@@ -55,3 +55,28 @@ test('lock readiness tolerates slow utility startup and still bounds a hung util
   held.assertHeld();
   await assert.rejects(acquireContinuityLock('/unused', {launch:() => child(false), readyTimeoutMs:10}), {code:'GOAL_LOCK_UNAVAILABLE'});
 });
+
+test('only a confirmed transfer to the approved next unit consumes the queue head, once', async t => {
+  const { recordGoalTransfer } = await import('./lib/continuity-finish.mjs');
+  const stateRoot = await mkdtemp(path.join(tmpdir(), 'goal-transfer-'));
+  t.after(() => rm(stateRoot, { recursive:true, force:true }));
+  const store = createContinuityStore(stateRoot);
+  const continuity = await store.create({
+    goal:{id:'g1',objective:'deliver',criteria:['verified'],remaining:['a','b','c'],status:'active'},
+    policy:{runtime:'orca',provider:'codex',account:'/account/personal',model:'model',effort:'high',argv:['codex']},
+    source:{path:'/work/goal.md',digest:'sha256:'+'a'.repeat(64)},
+  });
+  const request = { stateRoot, continuity, unit:'a', goalSnapshot:{digest:'snapshot'},
+    successor:{unit:'b',approved:true}, started:{key:'start',result:{sessionId:'child',incarnationId:'first',cwd:'/work'}} };
+  for (const change of [{unit:'c'}, {successor:{unit:'c',approved:true}}, {successor:{unit:'b',approved:false}}]) {
+    await assert.rejects(recordGoalTransfer({...request,...change}), {code:'CONTINUITY_STALE'});
+    assert.deepEqual(await store.read('g1'), continuity);
+  }
+  await recordGoalTransfer(request);
+  await recordGoalTransfer(request);
+  const result = await store.read('g1');
+  assert.deepEqual(result.goal.remaining,['b','c']);
+  assert.equal(result.transfers.length,1);
+  assert.equal(result.revision,continuity.revision+1);
+  await assert.rejects(recordGoalTransfer({...request,started:{...request.started,key:'different'}}),{code:'CONTINUITY_STALE'});
+});

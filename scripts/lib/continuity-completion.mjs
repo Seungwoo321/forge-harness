@@ -21,7 +21,8 @@ export async function validateGoalCompletion({ continuity, unit, proof, unitStor
     const record = await unitStore.read(item.unit);
     const retainedDelivery = item.unit !== unit && record?.state === 'Delivered' && (continuity.transfers ?? []).some(transfer =>
       transfer.unit === item.unit && transfer.deliveredContinuation === true && transfer.unitDigest === effectArgsDigest(record));
-    if (!record || record.continuity?.goalId !== continuity.goal.id || !record.accepted
+    // Read-only observations and review decisions cannot substitute for accepted product changes.
+    if (!record || ['ops', 'review'].includes(record.kind) || record.continuity?.goalId !== continuity.goal.id || !record.accepted
       || (item.unit === unit && !requireClosed ? !['Accepted', 'Delivering', 'Delivered'].includes(record.state) : record.state !== 'Closed' && !retainedDelivery)) throw invalid('goal evidence must come from an accepted goal unit');
     const coverage = acceptanceCoverage(productAcceptance(record), record.evidence ?? []);
     const mapped = clarifiedGoalReferences(record, continuity, item.criterion);

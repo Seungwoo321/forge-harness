@@ -120,7 +120,12 @@ codex plugin add forge-harness@forge-harness
 pnpm install
 pnpm test
 pnpm check
+pnpm package
 ```
+
+`pnpm check`는 문서의 적합성 ID 중복과 누락된 참조, 로컬 링크와 앵커를 검사한다. 제품 동작과 근거의 의미는 별도로 검토한다.
+
+`pnpm package`는 Git이 추적하는 배포 대상 파일을 `.local/tmp/forge-harness-<버전>/`에 모으고 SHA-256 요약값을 출력한다. 두 마켓플레이스 설정과 플러그인 매니페스트의 버전이 일치해야 한다. 같은 내용은 재사용하며 다른 내용이 있는 폴더는 덮어쓰지 않는다.
 
 로컬 설치는 공개 파일만 담긴 깨끗한 패키지 디렉터리에서 `claude plugin marketplace add .` 또는 `codex plugin marketplace add .` 후 위 설치 명령을 사용한다. 설치 원본에 비밀·로컬 작업 데이터를 포함하지 않는다. 테스트는 임시 패키지를 원본 checkout 밖으로 옮겨 첫 단계 흐름과 배포 참조를 검사한다. 설치 검증 시에는 `CLAUDE_CONFIG_DIR`·`CODEX_HOME`을 각각 빈 임시 디렉터리로 지정하며, **설치 원본 밖에** 둔다. 로컬 패키지 복사가 설정 캐시를 재귀 복사하지 않게 한다.
 

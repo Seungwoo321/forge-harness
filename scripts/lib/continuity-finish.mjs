@@ -58,10 +58,12 @@ export async function recordGoalTransfer({stateRoot,continuity,goalSnapshot,unit
           throw Object.assign(new Error('goal transfer conflicts with recorded effect'), { code: 'CONTINUITY_STALE' });
         return current;
       }
-      if (!current || current.revision !== continuity.revision || !current.goal.remaining.includes(unit))
+      if (!current || current.revision !== continuity.revision || current.goal.status !== 'active'
+        || current.goal.remaining[0] !== unit || current.goal.remaining[1] !== successor.unit
+        || successor.approved !== true)
         throw Object.assign(new Error('goal changed while successor was starting'), { code: 'CONTINUITY_STALE' });
       return { ...current, revision: current.revision + 1,
-        goal: { ...current.goal, remaining: current.goal.remaining.filter(item => item !== unit) },
+        goal: { ...current.goal, remaining: current.goal.remaining.slice(1) },
         transfers: [...(current.transfers ?? []), { unit, successor: successor.unit, goalDigest: goalSnapshot.digest, effectKey: started.key, sessionId: started.result.sessionId, incarnationId: started.result.incarnationId, cwd: started.result.cwd }] };
     });
   }

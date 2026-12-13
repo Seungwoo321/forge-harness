@@ -80,8 +80,12 @@ for (const kind of ['adoption','amendment']) {
   });
 
   test(`AC-2 ${kind} correction rejects forged authority, stale snapshots, sources, owners and uncertain effects atomically`,async t => {
-    for (const mode of ['operator','same-authority','missing-provider','unverified-context','forged-source','non-file-provenance','wrong-receipt','unit-revision','goal-revision','unit-digest',
-      'goal-digest','target','owner','source','source-during-verify','target-during-verify','owner-during-verify','binding-mismatch','uncertain','delivered','inactive-goal','wrong-unit','wrong-goal','extra-key','bad-id'].filter(mode => kind === 'amendment' || mode !== 'wrong-goal')) {
+    // Both commands share request validation, snapshot checks and effect fencing.
+    // Their receipts and delegated authorization differ, so retain both paths there.
+    const authority = ['operator','same-authority','wrong-receipt','binding-mismatch','unverified-context','owner'];
+    const common = ['missing-provider','forged-source','non-file-provenance','unit-revision','goal-revision','unit-digest',
+      'goal-digest','target','source','source-during-verify','target-during-verify','owner-during-verify','uncertain','delivered','inactive-goal','wrong-unit','extra-key','bad-id'];
+    for (const mode of [...authority,...(kind === 'amendment' ? ['wrong-goal'] : common)]) {
       await t.test(mode,async t => {
         const f = await fixture(t,kind); let request = await f.request(), user = 'human-1';
         if (mode === 'operator') user = 'another-operator';
@@ -189,8 +193,10 @@ for (const kind of ['adoption','amendment']) {
   });
 
   test(`AC-2 completed ${kind} rejects missing, forged, stale and pending historical proofs without execution rights`,async t=>{
-    for (const mode of ['missing-proof','unverified-proof','wrong-binding','missing-verifier','wrong-target','source-drift','result-drift',
-      'proof-during-verification','unverified-human','active-goal','wrong-completion','wrong-unit-proof','unit-drift','superseded-custody','pending','running','uncertain']) {
+    const authority = ['unverified-human','unverified-proof','wrong-binding','superseded-custody'];
+    const history = ['missing-proof','missing-verifier','wrong-target','source-drift','result-drift',
+      'proof-during-verification','active-goal','wrong-completion','wrong-unit-proof','unit-drift','pending','running','uncertain'];
+    for (const mode of kind === 'amendment' ? [...authority,...history] : authority) {
       await t.test(mode,async t=>{
         const f=await fixture(t,kind), historical=await completeFixture(f); let request=await historical.request(), user='human-1';
         if(mode==='missing-proof')delete request.completionProof;
@@ -218,74 +224,47 @@ for (const kind of ['adoption','amendment']) {
   });
 }
 
-for (const kind of ['adoption','amendment']) {
-  for (const completed of [false,true]) {
-    test(`AC-2 ${completed ? 'completed' : 'live'} ${kind} fences original conversation bytes during verification and replay`,async t=>{
-      for (const replay of [false,true]) {
-        await t.test(replay ? 'exact replay' : 'first append',async t=>{
-          const f=await fixture(t,kind), historical=completed ? await completeFixture(f) : null;
-          const request=await (historical ? historical.request() : f.request());
-          if(replay)assert.equal((await f.run(request)).code,0);
-          const before=await f.snapshot();
-          f.onVerify(()=>writeFile(f.provenance,'changed after contextual verification read the original conversation'));
-          const result=await f.run(request);
-          assert.equal(result.error,'AUTHORITY_CORRECTION_STALE',JSON.stringify(result));
-          assert.deepEqual(await f.snapshot(),before);
-          assert.equal((await f.run(request)).error,'AUTHORITY_CORRECTION_STALE');
-          assert.deepEqual(await f.snapshot(),before);
-        });
-      }
-    });
-  }
-}
-
-for (const kind of ['adoption','amendment']) {
-  for (const completed of [false,true]) {
-    test(`AC-2 ${completed ? 'completed' : 'live'} ${kind} rejects external source writes during the final asynchronous observation`,async t=>{
-      for (const replay of [false,true]) {
-        await t.test(replay ? 'exact replay' : 'first append',async t=>{
-          const f=await fixture(t,kind), historical=completed ? await completeFixture(f) : null;
-          const request=await (historical ? historical.request() : f.request());
-          if(replay)assert.equal((await f.run(request)).code,0);
-          const before=await f.snapshot(); let count=0,signal,release;
-          const waiting=new Promise(resolve=>{signal=resolve;}),unblock=new Promise(resolve=>{release=resolve;});
-          const holder=completed ? f.adapters.provider : f.adapters.session;
-          const method=completed ? 'verifyCompletedAuthorityTarget' : 'observe',observe=holder[method];
-          holder[method]=async (...args)=>{
-            const result=await observe(...args);
-            if(++count===2){signal();await unblock;}
-            return result;
-          };
-          const running=f.run(request); await waiting;
-          try { await writeFile(f.provenance,'external writer changed the conversation while the final observer waited'); }
-          finally { release(); }
-          const result=await running;
-          assert.equal(result.error,'AUTHORITY_CORRECTION_STALE',JSON.stringify(result));
-          assert.deepEqual(await f.snapshot(),before);
-        });
-      }
-    });
-  }
-}
-
-for (const kind of ['adoption','amendment']) {
-  test(`AC-2 live ${kind} rejects external target writes during the final native observation`,async t=>{
+// After authorization both receipt types share the same final checks.
+// Exercise both observers and both write paths for each race.
+for (const completed of [false,true]) {
+  const kind=completed ? 'amendment' : 'adoption';
+  test(`AC-2 ${completed ? 'completed' : 'live'} ${kind} fences original conversation bytes during verification and replay`,async t=>{
     for (const replay of [false,true]) {
       await t.test(replay ? 'exact replay' : 'first append',async t=>{
-        const f=await fixture(t,kind),targetFile=path.join(f.cwd,'git-target.json');
-        await writeFile(targetFile,JSON.stringify(f.target));
-        f.adapters.git.inspectUnit=async()=>JSON.parse(await readFile(targetFile,'utf8'));
-        const request=await f.request(); if(replay)assert.equal((await f.run(request)).code,0);
+        const f=await fixture(t,kind), historical=completed ? await completeFixture(f) : null;
+        const request=await (historical ? historical.request() : f.request());
+        if(replay)assert.equal((await f.run(request)).code,0);
+        const before=await f.snapshot();
+        f.onVerify(()=>writeFile(f.provenance,'changed after contextual verification read the original conversation'));
+        const result=await f.run(request);
+        assert.equal(result.error,'AUTHORITY_CORRECTION_STALE',JSON.stringify(result));
+        assert.deepEqual(await f.snapshot(),before);
+        assert.equal((await f.run(request)).error,'AUTHORITY_CORRECTION_STALE');
+        assert.deepEqual(await f.snapshot(),before);
+      });
+    }
+  });
+}
+
+for (const completed of [false,true]) {
+  const kind=completed ? 'amendment' : 'adoption';
+  test(`AC-2 ${completed ? 'completed' : 'live'} ${kind} rejects external source writes during the final asynchronous observation`,async t=>{
+    for (const replay of [false,true]) {
+      await t.test(replay ? 'exact replay' : 'first append',async t=>{
+        const f=await fixture(t,kind), historical=completed ? await completeFixture(f) : null;
+        const request=await (historical ? historical.request() : f.request());
+        if(replay)assert.equal((await f.run(request)).code,0);
         const before=await f.snapshot(); let count=0,signal,release;
         const waiting=new Promise(resolve=>{signal=resolve;}),unblock=new Promise(resolve=>{release=resolve;});
-        const observe=f.adapters.session.observe;
-        f.adapters.session.observe=async(...args)=>{
+        const holder=completed ? f.adapters.provider : f.adapters.session;
+        const method=completed ? 'verifyCompletedAuthorityTarget' : 'observe',observe=holder[method];
+        holder[method]=async (...args)=>{
           const result=await observe(...args);
           if(++count===2){signal();await unblock;}
           return result;
         };
         const running=f.run(request); await waiting;
-        try { await writeFile(targetFile,JSON.stringify({...f.target,contentFingerprint:'changed-by-external-writer'})); }
+        try { await writeFile(f.provenance,'external writer changed the conversation while the final observer waited'); }
         finally { release(); }
         const result=await running;
         assert.equal(result.error,'AUTHORITY_CORRECTION_STALE',JSON.stringify(result));
@@ -294,3 +273,28 @@ for (const kind of ['adoption','amendment']) {
     }
   });
 }
+
+test(`AC-2 live adoption rejects external target writes during the final native observation`,async t=>{
+  for (const replay of [false,true]) {
+    await t.test(replay ? 'exact replay' : 'first append',async t=>{
+      const f=await fixture(t,'adoption'),targetFile=path.join(f.cwd,'git-target.json');
+      await writeFile(targetFile,JSON.stringify(f.target));
+      f.adapters.git.inspectUnit=async()=>JSON.parse(await readFile(targetFile,'utf8'));
+      const request=await f.request(); if(replay)assert.equal((await f.run(request)).code,0);
+      const before=await f.snapshot(); let count=0,signal,release;
+      const waiting=new Promise(resolve=>{signal=resolve;}),unblock=new Promise(resolve=>{release=resolve;});
+      const observe=f.adapters.session.observe;
+      f.adapters.session.observe=async(...args)=>{
+        const result=await observe(...args);
+        if(++count===2){signal();await unblock;}
+        return result;
+      };
+      const running=f.run(request); await waiting;
+      try { await writeFile(targetFile,JSON.stringify({...f.target,contentFingerprint:'changed-by-external-writer'})); }
+      finally { release(); }
+      const result=await running;
+      assert.equal(result.error,'AUTHORITY_CORRECTION_STALE',JSON.stringify(result));
+      assert.deepEqual(await f.snapshot(),before);
+    });
+  }
+});

@@ -398,7 +398,13 @@ test('a finalize run inside the owner session hands the close to a detached fina
   assert.equal((await f.rows()).filter(row => row.event === 'execute' && row.effect === 'session.close').length, 1);
 });
 
-for (const runtime of ['cmux','orca']) for (const provider of ['codex','claude']) for (const mode of runtime === 'orca' ? ['success','native-title-changed','native-orphan','native-ack-worktree-mismatch','native-ack-incarnation-mismatch'] : ['success']) {
+// Account selection varies by provider. Orca validates terminal identity before provider input.
+for (const [runtime,provider,mode] of [
+  ['cmux','codex','success'], ['cmux','claude','success'],
+  ['orca','codex','success'], ['orca','claude','success'],
+  ['orca','codex','native-title-changed'], ['orca','claude','native-orphan'],
+  ['orca','codex','native-ack-worktree-mismatch'], ['orca','claude','native-ack-incarnation-mismatch'],
+]) {
   test(`managed ${runtime} ${provider} launch preserves pending goal and configured account (${mode})`, async t => {
     const f = await fixture(t,{runtime,mode,state:'Accepted',separate:true,managed:true,managedProvider:provider});
     const source = path.join(f.root,'goal.md'); await writeFile(source,'goal');

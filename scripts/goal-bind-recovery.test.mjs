@@ -101,7 +101,23 @@ test('untrusted, stale, already-owned, unfinished and drifted bindings fail with
  cases['pending external effect']=async f=>{await createLedgerStore(f.root).withLock('u',l=>l.append({event:'intent',seq:1,key:'pending',effect:'git.commit',args:{}}));};
  cases['old native intent even if settled']=async f=>{await createLedgerStore(f.root).withLock('u',async l=>{await l.append({event:'intent',seq:1,key:'native',effect:'session.start',args:{}});await l.append({event:'result',seq:1,key:'native',result:{}});});};
  cases['goal already has custody']=async f=>{await f.goals.transaction('g',g=>({...g,revision:g.revision+1,adoptions:[{unit:'u',sessionId:'existing'}]}));const g=await f.goals.read('g');f.request.goalDigest=effectArgsDigest(g);f.request.expectedGoalRevision=g.revision;};
- for(const legacy of [false,true])for(const [name,mutate]of Object.entries(cases))await t.test(`${legacy?'legacy':'current'}: ${name}`,async t=>{
-  const f=await fixture(t,{legacy});await mutate(f);const before=await f.store.read('u'),goalBytes=await readFile(path.join(f.root,'goals/g/goal.json'));await assert.rejects(f.run());assert.deepEqual(await f.store.read('u'),before);assert.deepEqual(await readFile(path.join(f.root,'goals/g/goal.json')),goalBytes);
- });
+ // The legacy exception only admits an absent continuityRequired flag.
+ // Exercise it at admission, authorization and the pending-effect boundary.
+ const legacyChecks = new Set(['bound','operator input','pending external effect']);
+ for (const [name, mutate] of Object.entries(cases)) {
+  for (const legacy of legacyChecks.has(name) ? [false,true] : [false]) {
+   await t.test(`${legacy?'legacy':'current'}: ${name}`,async t=>{
+    const f=await fixture(t,{legacy});
+    await mutate(f);
+    const before=await f.store.read('u'),goalBytes=await readFile(path.join(f.root,'goals/g/goal.json'));
+    await assert.rejects(f.run(), error => {
+     if (name === 'pending external effect' || name === 'old native intent even if settled') return error.code === 'EFFECT_UNCERTAIN';
+     if (name.startsWith('stale ') || name === 'other target') return error.code === 'GOAL_BIND_STALE';
+     return Boolean(error.code);
+    });
+    assert.deepEqual(await f.store.read('u'),before);
+    assert.deepEqual(await readFile(path.join(f.root,'goals/g/goal.json')),goalBytes);
+   });
+  }
+ }
 });

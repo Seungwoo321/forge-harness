@@ -2,6 +2,7 @@ import {chmod,cp,lstat,mkdtemp,readdir,readFile,readlink,realpath,rm,writeFile,m
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {repositoryPtyFixture} from './lib/gate-broker.mjs';
 import {createAdapters} from './lib/adapters.mjs';
 import {executeCapturedGate,capturedGateReport,persistCapturedReport} from './lib/gate-execution.mjs';
 import {parseGateReport} from './lib/evidence.mjs';
@@ -29,7 +30,7 @@ export async function describeRepositorySelfTests({cwd=process.cwd(),command=cre
     runtimePaths.push(path.dirname(await realpath(developer.stdout.trim())));
   }
   return {id:'tests',format:'tap',acPattern:'AC-[0-9]+',command:[process.execPath,'scripts/verify-self-tests.mjs','--inside',pnpmExecutable],
-    files,config:{nestedIsolation:'sibling-sandbox',runtimePaths},outputDirectories:['work'],toolVersions:{node:process.version,pnpm:version.stdout.trim()}};
+    files,config:{nestedIsolation:'sibling-sandbox',runtimePaths,...(process.platform==='darwin'?{repositoryFixture:repositoryPtyFixture}:{})},outputDirectories:['work'],toolVersions:{node:process.version,pnpm:version.stdout.trim()}};
 }
 
 export async function prepareSelfTestEnvironment(pnpmExecutable){
@@ -74,7 +75,7 @@ async function main(){
   const sourceRoot=await realpath(process.cwd()),gate=await describeRepositorySelfTests({cwd:sourceRoot});
   const directory=await mkdtemp(path.join(os.tmpdir(),'repository-self-tests-'));
   try{
-    const execution=await executeCapturedGate({gate,sourceRoot,directory,command:createAdapters().command});
+    const execution=await executeCapturedGate({gate,sourceRoot,directory,command:createAdapters().command,repositorySelfTest:true});
     const reportPath=await persistCapturedReport({stateRoot:path.join(sourceRoot,'.local/verification'),unit:'self-tests',content:execution.stdout});
     const result=capturedGateReport({gate,execution,reportPath});
     const parsed=parseGateReport({...gate,...result,result});

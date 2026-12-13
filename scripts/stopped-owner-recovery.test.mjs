@@ -79,7 +79,7 @@ async function fixture(t, managed = false, stoppedFrom = 'Implementing', normal 
 }
 
 test('external closure observation preserves stopped history and public same-unit resume selects exactly one fresh owner (AC-3)',async t=>{
- for(const managed of [false,true])for(const stoppedFrom of ['Implementing','SelfGated','InReview','Accepted'])await t.test(`${managed?'managed':'existing'} retained ${stoppedFrom}`,async t=>{
+ for(const [managed,stoppedFrom] of [[false,'Implementing'],[true,'SelfGated'],[false,'InReview'],[true,'Accepted']])await t.test(`${managed?'managed':'existing'} retained ${stoppedFrom}`,async t=>{
   const f=await fixture(t,managed,stoppedFrom),before=await readFile(f.unitFile),oldGoal=await f.goals.read('goal'),request=await f.request();
   assert.equal((await f.activate()).error,'SESSION_CLOSE_PENDING');
   const results=await Promise.all([f.recover(request),f.recover(request)]);for(const result of results)assert.equal(result.code,0,JSON.stringify(result));
@@ -198,7 +198,10 @@ test('different concurrent recovery IDs cannot both retire custody',async t=>{
 });
 
 test('native external closure observer requires complete inventory and process absence, without executing closure',async t=>{
- for(const runtime of ['cmux','orca'])for(const mode of ['absent','surface-live','process-live','inventory-unknown','process-unknown','surface-race','process-race','transport-failure'])await t.test(`${runtime}: ${mode}`,async()=>{
+ // Each runtime parses its own inventory, then both use the same process observer.
+ const inventory=['absent','surface-live','inventory-unknown','surface-race','transport-failure'];
+ const processesToCheck=['process-live','process-unknown','process-race'];
+ for(const runtime of ['cmux','orca'])for(const mode of runtime==='cmux'?[...inventory,...processesToCheck]:inventory)await t.test(`${runtime}: ${mode}`,async()=>{
   const owner={runtime,sessionId:'old',incarnationId:'old-v1',cwd:'/project',worker:{pid:42,incarnationId:'worker-v1',threadId:'thread',executable:'/bin/codex'}};
   let trees=0,processes=0;const calls=[];
   const command=async(binary,args)=>{calls.push([binary,args]);let output;

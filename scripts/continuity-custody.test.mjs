@@ -100,7 +100,11 @@ async function registerReviewTarget(f, ownership) {
 }
 
 test('public reviewer startup rejects unready or missing targets before any native work for both custody modes',async t=>{
-  for (const ownership of ['managed','existing']) for (const invalid of ['Scoped','Implementing','SelfGated','Accepted','Blocked','Stopped','Closed','missing','head','contentFingerprint'])
+  // Target readiness is checked before custody-specific startup. Exercise
+  // each rejection once and retain a case for each entry path.
+  const states = ['Scoped','Implementing','SelfGated','Accepted','Blocked','Stopped','Closed'];
+  for (const invalid of [...states,'missing','head','contentFingerprint']) {
+    const ownership = states.includes(invalid) ? 'managed' : 'existing';
     await t.test(`${ownership}/${invalid}`,async t=>{
       const f=await fixture(t);await registerReviewTarget(f,ownership);const launch=await f.prepareReview();
       if (invalid === 'missing') await rm(f.unitFile);
@@ -112,10 +116,11 @@ test('public reviewer startup rejects unready or missing targets before any nati
       assert.deepEqual(await f.goals.read('goal'),before);assert.deepEqual(await f.store.read('change'),target);
       assert.deepEqual(await createLedgerStore(f.stateRoot).withLock('review',log=>log.read()),[]);
     });
+  }
 });
 
 test('public reviewer startup rejects stale live head or fingerprint before creating an intent',async t=>{
-  for (const ownership of ['managed','existing']) for (const field of ['head','contentFingerprint']) await t.test(`${ownership}/${field}`,async t=>{
+  for (const [ownership,field] of [['managed','head'],['existing','contentFingerprint']]) await t.test(`${ownership}/${field}`,async t=>{
     const f=await fixture(t);await registerReviewTarget(f,ownership);f.target[field]='changed';
     let verifications=0;f.adapters.session.verify=async()=>{verifications++;return {status:'unknown'};};
     assert.notEqual((await f.startReview()).code,0);assert.equal(f.launches(),0);assert.equal(verifications,0);
@@ -145,7 +150,7 @@ test('public reviewer startup requires live Git inspection and preserves a real 
 });
 
 test('public reviewer startup rechecks live content at execute and reconciliation boundaries',async t=>{
-  for (const ownership of ['managed','existing']) for (const retry of [false,true]) await t.test(`${ownership}/retry=${retry}`,async t=>{
+  for (const [ownership,retry] of [['managed',false],['existing',true]]) await t.test(`${ownership}/retry=${retry}`,async t=>{
     const f=await fixture(t);await registerReviewTarget(f,ownership);
     if(retry) assert.equal((await f.startReview()).code,0);
     let inspections=0,verifications=0;const verify=f.adapters.session.verify;

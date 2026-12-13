@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,rm,realpath,symlink} from 'node:fs/promises';
 import os from 'node:os';
+import {createConnection} from 'node:net';
 import path from 'node:path';
-import {createGateBroker,requestBrokerGate,requestBrokerCleanup} from './lib/gate-broker.mjs';
+import {createGateBroker,requestBrokerGate,requestBrokerCleanup,requestRepositoryPtyFixture,repositoryPtyFixture} from './lib/gate-broker.mjs';
 import {executeCapturedGate,capturedGateReport} from './lib/gate-execution.mjs';
 import {createAdapters} from './lib/adapters.mjs';
 import {gateFingerprint} from './lib/evidence.mjs';
@@ -144,4 +145,55 @@ test('AC-2 cleanup capabilities restrict exact roots and drain accepted cleanup 
  await ready;let closed=false;const closing=broker.close().then(()=>closed=true);
  assert.equal(closed,false);release();await request;await closing;assert.equal(closed,true);assert.equal(calls,1);
  await assert.rejects(requestBrokerCleanup(broker.endpoint,{root:snapshot,dev:'1',ino:'2'}));
+});
+
+test('AC-2 fixed PTY fixture is one-shot, top-scope, and accepts no executable or path',async t=>{
+ const root=await fixture(t),snapshotRoot=path.join(root,'output/snapshot'),temporaryRoot=path.join(snapshotRoot,'.forge-gate-tmp');
+ const execution={sourceRoot:root,snapshotRoot,temporaryRoot,runtimePaths:[],outputRoots:[temporaryRoot],command:['nested'],env:{}};
+ const deny=async endpoint=>{
+  const {port,token}=JSON.parse(endpoint);
+  const response=await new Promise((resolve,reject)=>{
+   const socket=createConnection({host:'127.0.0.1',port});let text='';
+   socket.setEncoding('utf8');socket.once('error',reject);
+   socket.on('data',chunk=>text+=chunk);socket.once('end',()=>resolve(JSON.parse(text)));
+   socket.once('connect',()=>socket.end(JSON.stringify({token,fixture:repositoryPtyFixture,command:['unknown'],cwd:root})));
+  });
+  assert.equal(response.error.code,'GATE_BROKER_INVALID');
+ };
+ let calls=0,nestedChecked=false;
+ const broker=await createGateBroker({root,outputs:[root],runtimePaths:[],runRepositoryPtyFixture:async()=>{
+  calls++;return {exitCode:3,signal:null,stdout:'partial',stderr:'fixed fixture failed'};
+ },execute:async(_input,endpoint)=>{
+  await assert.rejects(requestRepositoryPtyFixture(endpoint),{code:'GATE_BROKER_INVALID'});
+  nestedChecked=true;return {exitCode:0,signal:null,stdout:'nested',stderr:''};
+ }});
+ t.after(()=>broker.close());
+ const ordinary=await createGateBroker({root,outputs:[root],runtimePaths:[],execute:async()=>{throw Error('no fallback');}});
+ t.after(()=>ordinary.close());
+ await assert.rejects(requestRepositoryPtyFixture(ordinary.endpoint),{code:'GATE_BROKER_INVALID'});
+ await deny(broker.endpoint);
+ await requestBrokerGate(broker.endpoint,execution);
+ assert.equal(nestedChecked,true);
+ assert.equal(calls,0);
+ assert.equal((await requestRepositoryPtyFixture(broker.endpoint)).exitCode,3);
+ await assert.rejects(requestRepositoryPtyFixture(broker.endpoint),{code:'GATE_BROKER_INVALID'});
+ assert.equal(calls,1);
+});
+
+test('AC-2 timed out terminal fixture fails closed, drains, and cannot be relaunched',async t=>{
+ const root=await fixture(t);let release,started,calls=0;
+ const ready=new Promise(resolve=>started=resolve),finished=new Promise((_,reject)=>release=reject);
+ const broker=await createGateBroker({root,outputs:[root],runtimePaths:[],execute:async()=>{throw Error('no fallback');},
+  runRepositoryPtyFixture:async()=>{calls++;started();await finished;}});
+ t.after(()=>broker.close());
+ const request=assert.rejects(requestRepositoryPtyFixture(broker.endpoint),{code:'ABORT_ERR'});
+ await ready;
+ await assert.rejects(requestRepositoryPtyFixture(broker.endpoint),{code:'GATE_BROKER_INVALID'});
+ let closed=false;
+ const closing=broker.close().then(()=>closed=true);
+ assert.equal(closed,false);
+ release(Object.assign(Error('terminal fixture deadline exceeded'),{code:'ABORT_ERR'}));
+ await request;await closing;
+ assert.equal(closed,true);assert.equal(calls,1);
+ await assert.rejects(requestRepositoryPtyFixture(broker.endpoint));
 });

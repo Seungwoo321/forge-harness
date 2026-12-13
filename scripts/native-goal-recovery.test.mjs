@@ -107,13 +107,9 @@ test('new route, missing failed-clear record, mismatching digest, foreign, modal
  assert.equal((await f.run()).code,3);const s=await f.read();assert.equal(s.clears,undefined);assert.equal(s.returns,0);assert.deepEqual(s.writes,[]);assert.equal((await f.ledger()).filter(r=>r.event==='draft-clear-recovery').length,0);});
 });
 
-test('public exact pending draft resumes Return without retyping or correction',async t=>{
- const f=await fixture(t,true);await f.pending('exact');assert.equal((await f.run()).code,0);const s=await f.read();assert.deepEqual(s.writes,[]);assert.equal(s.keys,undefined);assert.equal(s.returns,1);
-});
-
-test('a marked pending goal follows its immutable receiver after the discovery title changes',async t=>{
+test('a renamed receiver submits its exact pending draft once without retyping or correction',async t=>{
  const f=await fixture(t,true);await f.pending('exact');await f.edit({title:'renamed by the native application'});
- assert.equal((await f.run()).code,0);const s=await f.read();assert.deepEqual(s.writes,[]);assert.equal(s.returns,1);assert.equal(s.launches,1);
+ assert.equal((await f.run()).code,0);const s=await f.read();assert.deepEqual(s.writes,[]);assert.equal(s.keys,undefined);assert.equal(s.returns,1);assert.equal(s.launches,1);
 });
 
 test('a renamed receiver cannot replace the thread of a marked pending goal',async t=>{
@@ -150,13 +146,13 @@ test('public trust timeout recovers the same reviewer and seq1 on Ready, with on
 });
 
 test('AC-1 AC-3 public first-input recovery keeps the original intent and worker across trust timeout and lazy rollout',async t=>{
- for(const version of ['0.167.1','0.168.0','0.169.0','0.169.1'])await t.test(version,async t=>{
- const f=await fixture(t,true,false,false,version),before=await f.store.read('change');assert.equal((await f.run()).code,3);
+ // native-goal-preturn covers every accepted version. Exercise the entire
+ // trust/recovery/replay sequence once against the newest supported one.
+ const f=await fixture(t,true,false,false,'0.169.1'),before=await f.store.read('change');assert.equal((await f.run()).code,3);
  await f.edit({trust:true});const result=await f.run();assert.equal(result.code,0,JSON.stringify(result));assert.equal(result.result.seq,1);
  assert.equal((await f.run()).code,0);const native=await f.read(),rows=await f.ledger();
  assert.equal(native.launches,1);assert.equal(native.returns,1);assert.equal(rows.filter(r=>r.event==='intent').length,1);assert.equal(rows.filter(r=>r.event==='submission').length,1);
  assert.deepEqual(await f.store.read('change'),before);
- });
 });
 
 test('unmaterialized recovery remains observation-only after a crash at the durable input boundary',async t=>{

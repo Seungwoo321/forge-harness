@@ -1,8 +1,8 @@
-import { createGateBroker, gateBrokerEnvironment, brokerCommandBootstrap } from './gate-broker.mjs';
+import { createGateBroker, gateBrokerEnvironment, brokerCommandBootstrap, repositoryPtyFixture } from './gate-broker.mjs';
 import {cleanupGateSnapshot} from './gate-cleanup.mjs';
 import { createGateSnapshot } from './gate-snapshot.mjs';
 import { gateFingerprint } from './evidence.mjs';
-import { link, lstat, mkdir, open, readFile, readlink, realpath, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 
@@ -20,7 +20,7 @@ function macProfile({source,root,tools,boundaries=[]}) {
     + boundaries.map(boundary=>`(deny file-read-data (require-not (require-any (literal "/") ${ancestors([boundary.root,...boundary.tools])} ${subpaths([boundary.root,...boundary.tools])})))(deny file-write* (require-not (require-any (literal "/dev/null") ${subpaths(boundary.outputs)})))(deny file-read* file-write* (subpath ${JSON.stringify(boundary.source)}))(deny file-read* file-write* file-link (literal ${JSON.stringify(boundary.secret)}))`).join('');
 }
 
-export async function executeCapturedGate({gate,directory,sourceRoot,command,platform=process.platform}) {
+export async function executeCapturedGate({gate,directory,sourceRoot,command,platform=process.platform,repositorySelfTest=false}) {
   if (!Array.isArray(gate?.command) || !gate.command.length || gate.command.some(value=>typeof value !== 'string' || !value || value.includes('\0'))
     || !path.isAbsolute(sourceRoot ?? '') || typeof command !== 'function') throw Object.assign(new TypeError('snapshot execution requires an exact command and source root'),{code:'GATE_SNAPSHOT_INVALID'});
   const captured={...gate,...(gate.config === undefined ? {} : {config:structuredClone(gate.config)}),command:[...gate.command],files:gate.files?.map(file=>({...file,content:Buffer.isBuffer(file.content) ? Buffer.from(file.content) : file.content})),...(gate.outputDirectories ? {outputDirectories:[...gate.outputDirectories]} : {})};
@@ -68,7 +68,31 @@ export async function executeCapturedGate({gate,directory,sourceRoot,command,pla
       capturedGate={sourceRoot:source,snapshotRoot:isolatedRoot,temporaryRoot:path.join(isolatedRoot,temporaryDirectory),runtimePaths:roots,command:captured.command,outputRoots:[...(captured.outputDirectories ?? []),temporaryDirectory].map(name=>path.join(isolatedRoot,name))};
       if (captured.config?.nestedIsolation === 'sibling-sandbox' && !process.env[gateBrokerEnvironment]) {
         const outputs=[...(captured.outputDirectories ?? []),temporaryDirectory].map(name=>path.join(isolatedRoot,name));
-        broker=await createGateBroker({root:isolatedRoot,outputs,runtimePaths:roots,cleanup:request=>cleanupGateSnapshot({root:request.root,identity:request,command,platform}),boundaries:[{root:isolatedRoot,tools:roots,outputs,source,secret:path.join(isolatedRoot,temporaryDirectory,'.broker-capability')}],execute:async (input,endpoint,boundaries)=>{
+        // No ordinary gate can grant itself a PTY through its descriptors or broker request.
+        const fixtureFile='scripts/session-runtime-tty.test.mjs';
+        let runRepositoryPtyFixture;
+        if(repositorySelfTest && captured.config?.repositoryFixture===repositoryPtyFixture
+          && captured.command[0]===process.execPath && captured.command[1]==='scripts/verify-self-tests.mjs'
+          && captured.command[2]==='--inside' && captured.files.some(file=>file.path===fixtureFile)){
+          const brokerTemporaryRoot=path.join(isolatedRoot,temporaryDirectory);
+          const capability=path.join(brokerTemporaryRoot,'.broker-capability');
+          // Allocate the PTY with a fixed environment before applying the child profile.
+          // The child sees no ancestor broker capability and can write only its own fixture output.
+          runRepositoryPtyFixture=async()=>{
+            const terminalRoot=await mkdtemp(path.join(brokerTemporaryRoot,'repository-pty-'));
+            const fixtureProfile=profile
+              +`(deny file-read-data file-read-metadata file-write* file-link (literal ${JSON.stringify(capability)}))`
+              +`(deny file-write* (require-not (require-any (literal "/dev/null") (subpath ${JSON.stringify(terminalRoot)}))))`;
+            try {
+              return await command('/usr/bin/env',['-i','PATH=/usr/bin:/bin','OPENSSL_CONF=/dev/null',
+                'HOME='+terminalRoot,'TMPDIR='+terminalRoot,'FORGE_REPOSITORY_INHERITED_PTY=1',
+                '/usr/bin/script','-q','/dev/null','/usr/bin/sandbox-exec','-p',fixtureProfile,
+                process.execPath,path.join(isolatedRoot,fixtureFile)],
+              {cwd:isolatedRoot,signal:AbortSignal.timeout(30000)});
+            } finally { await rm(terminalRoot,{recursive:true,force:true}); }
+          };
+        }
+        broker=await createGateBroker({root:isolatedRoot,outputs,runtimePaths:roots,runRepositoryPtyFixture,cleanup:request=>cleanupGateSnapshot({root:request.root,identity:request,command,platform}),boundaries:[{root:isolatedRoot,tools:roots,outputs,source,secret:path.join(isolatedRoot,temporaryDirectory,'.broker-capability')}],execute:async (input,endpoint,boundaries)=>{
           const profile=macProfile({source:input.sourceRoot,root:input.snapshotRoot,tools:input.runtimePaths,
             boundaries});
           return command('/usr/bin/sandbox-exec',['-p',profile,process.execPath,'-e',brokerCommandBootstrap],{cwd:input.snapshotRoot,

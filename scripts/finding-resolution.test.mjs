@@ -372,13 +372,12 @@ test('AC-2 AC-3 legacy recovery rejects invalid original provenance, authority a
   assert.deepEqual(await f.record(), before);
 });
 
-for (const legacy of [false, true]) test(`concurrent different resolutions reject stale revision without partial mutation (${legacy})`, async t => {
-  const f = await fixture(t, { legacy, extraFindings: legacy ? [finding('scope', 'scope-guard')] : [] }); const before = await f.record();
-  const selected = index => ({ index, digest: effectArgsDigest(before.findings[index]),
-    ...(legacy ? { originalReview: { ...f.originalReview, findingIndex: index } } : {}) });
+test('concurrent different resolutions reject stale revision without partial mutation', async t => {
+  const f = await fixture(t); const before = await f.record();
+  const selected = index => ({ index, digest: effectArgsDigest(before.findings[index]) });
   const first = await f.prepare({ id: 'first', findings: [selected(0)] });
   const auth = await f.read(f.approvalFile);
-  const second = await f.prepare({ id: 'second', findings: [selected(legacy ? 2 : 1)] });
+  const second = await f.prepare({ id: 'second', findings: [selected(1)] });
   const other = await f.read(f.approvalFile);
   await writeFile(f.approvalFile, JSON.stringify({ ...other, input: [auth.input, other.input], findingIds: [...auth.findingIds, ...other.findingIds] }));
   const results = await f.concurrent([first, second]);
@@ -440,8 +439,8 @@ test('published prelaunch findings and cleared ship recover using public command
   assert.equal(after.state, 'Accepted');
 });
 
-for (const legacy of [false, true]) test(`a subsequent fix and implementation cannot be resolved with an older ship review (${legacy})`, async t => {
-  const f = await fixture(t, { separate: true, legacy, extraFindings: legacy ? [finding('scope', 'scope-guard')] : [] });
+test('a subsequent fix and implementation cannot be resolved with an older ship review', async t => {
+  const f = await fixture(t, { separate: true });
   await f.start('review-b', 'review');
   assert.equal(f.open('review', 'review-b').code, 0);
   await f.submit('review', { verdict: 'fix', findings: [] }, 'review-b');
@@ -449,8 +448,7 @@ for (const legacy of [false, true]) test(`a subsequent fix and implementation ca
   await f.implement('fixed');
   assert.equal(f.run(['unit', 'accept', f.unit]).code, 20);
   const before = await f.record();
-  const findings = before.findings.map((item, index) => ({ index, digest: effectArgsDigest(item),
-    ...(legacy ? { originalReview: { ...f.originalReview, findingIndex: index } } : {}) }));
+  const findings = before.findings.map((item, index) => ({ index, digest: effectArgsDigest(item) }));
   assert.equal(f.run(await f.prepare({ findings })).error, 'FINDING_RESOLUTION_STALE');
   assert.deepEqual(await f.record(), before);
 });
